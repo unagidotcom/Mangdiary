@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   AtSign,
   BarChart3,
+  Bell,
   BookOpen,
   Camera,
   Check,
@@ -12,12 +13,12 @@ import {
   Home,
   Image,
   Info,
+  Minus,
   Link as LinkIcon,
   LogOut,
   MessageCircle,
   Mic,
   Moon,
-  MoreVertical,
   PanelLeftClose,
   PanelLeftOpen,
   PenLine,
@@ -32,11 +33,22 @@ import {
   ChevronDown,
   X as CloseIcon,
 } from "lucide-react";
-import { AnimatePresence, motion } from "framer-motion";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent, ReactNode } from "react";
+import { AnimatePresence, motion, useIsPresent } from "framer-motion";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
+import { DiaryExportPreview } from "./components/DiaryExportPreview";
+import { useCircleMessageBroadcast } from "./hooks/useCircleMessageBroadcast";
+import { useCircleTyping } from "./hooks/useCircleTyping";
+import { useJournalArchive } from "./hooks/useJournalArchive";
+import { useJournalRange } from "./hooks/useJournalRange";
 import { useSpeechRecognition } from "./hooks/useSpeechRecognition";
+import { circleMessageFields, circleMessageLimit, mergeCircleMessages, messageFromDb } from "./lib/circleMessages";
+import type { ChatMessage, DbCircleMessage } from "./lib/circleMessages";
 import { dateMonthsAgo, dateYearsAgo, greeting, isoToday, longDate, themeForTime } from "./lib/date";
+import { groupLegacyInbox, splitInbox } from "./lib/inbox";
+import type { AppNotification, DbNotification, DbNotificationMatch, InboxFilter } from "./lib/inbox";
+import { buildRangeAnalytics, entryFilterStartDate, isEntryInFilter } from "./lib/journalAnalytics";
+import type { EntryFilter, RangeAnalytics, RangeEntry } from "./lib/journalAnalytics";
 import { hasSupabaseConfig, supabase } from "./lib/supabase";
 import type { AppIssue, EntryInsight, InsightCard, JournalEntry, SaveState, UserProfile } from "./types";
 
@@ -53,44 +65,6 @@ const emptyInsight: EntryInsight = {
 const dreamChatEmojis = ["🌙", "✨", "🌀", "👁️", "💫", "🤯", "🌌", "🕯️", "🌊", "🔮", "💭", "😮", "🫧", "⭐", "🌸", "😶"];
 
 const draftKeyFor = (entryId: string) => `lumora-draft-${entryId}`;
-const welcomeSeenKey = "mangdiary-welcome-seen";
-
-type AppNotification = {
-  id: string;
-  type: "dream_match" | "reflection_ready" | "memory_image" | "accepted_share" | "message" | "system";
-  title: string;
-  body: string;
-  time: string;
-  isRead: boolean;
-  relatedMatchId: string | null;
-  relatedEntryId: string | null;
-  matchPairKey?: string;
-};
-
-type DbNotification = {
-  id: string;
-  type: AppNotification["type"];
-  title: string;
-  body: string | null;
-  is_read: boolean;
-  related_match_id: string | null;
-  related_entry_id: string | null;
-  created_at: string;
-};
-
-type DbCircleMessage = {
-  id: string;
-  circle_id: string;
-  sender_id: string;
-  content: string;
-  created_at: string;
-};
-
-type DbNotificationMatch = {
-  id: string;
-  user_a_id: string;
-  user_b_id: string;
-};
 
 type LegalDocKey = "terms" | "privacy" | "cookies" | "ai" | "contact";
 
@@ -128,17 +102,11 @@ type ActiveDreamMatch = {
 };
 
 type CommandView = "archive" | "insights" | "analytics";
+type ArchiveFilter = "all" | EntryFilter;
 
 type SocialStage = "none" | "consent" | "share" | "chat";
 
-type ArchiveShareState = "idle" | "sharing" | "error";
-
-type ChatMessage = {
-  id: string;
-  author: "you" | "other" | "system";
-  body: string;
-  time: string;
-};
+type ArchiveDetail = "reflection" | "image";
 
 type LoadCircleMessagesOptions = {
   quiet?: boolean;
@@ -328,7 +296,6 @@ const legalDocuments: Record<LegalDocKey, LegalDocument> = {
 export function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [booting, setBooting] = useState(true);
-  const [welcomeSeen, setWelcomeSeen] = useState(() => sessionStorage.getItem(welcomeSeenKey) === "true");
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
@@ -344,16 +311,10 @@ export function App() {
     return () => data.subscription.unsubscribe();
   }, []);
 
-  function dismissWelcome() {
-    sessionStorage.setItem(welcomeSeenKey, "true");
-    setWelcomeSeen(true);
-  }
-
   if (booting) return <Splash />;
   if (!hasSupabaseConfig) return import.meta.env.DEV ? <LocalPreviewApp /> : <MissingConfig />;
-  if (!session) return <AuthScreen onStartedSignIn={dismissWelcome} />;
-  if (!welcomeSeen) return <WelcomeScreen user={session.user} onContinue={dismissWelcome} />;
-  return <JournalApp user={session.user} />;
+  if (!session) return <AuthScreen />;
+  return <JournalApp key={session.user.id} user={session.user} />;
 }
 
 function Splash() {
@@ -535,34 +496,37 @@ function LocalPreviewApp() {
   );
 }
 
-function AuthScreen({ onStartedSignIn }: { onStartedSignIn: () => void }) {
+function AuthScreen() {
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [pending, setPending] = useState<"google" | "password" | null>(null);
   const [loginIdentifier, setLoginIdentifier] = useState("");
   const [password, setPassword] = useState("");
 
   async function signInWithGoogle() {
-    setLoading(true);
+    if (pending) return;
+    setPending("google");
     setError("");
-    onStartedSignIn();
-    const { error: authError } = await supabase.auth.signInWithOAuth({
-      provider: "google",
-      options: { redirectTo: window.location.origin },
-    });
-    if (authError) {
-      setLoading(false);
-      setError(authError.message);
+    try {
+      const { error: authError } = await supabase.auth.signInWithOAuth({
+        provider: "google",
+        options: { redirectTo: window.location.origin },
+      });
+      if (authError) throw authError;
+    } catch (authError) {
+      setPending(null);
+      setError(authError instanceof Error ? authError.message : "Could not open Google sign-in. Try again.");
     }
   }
 
   async function signInWithPassword() {
+    if (pending) return;
     const identifier = loginIdentifier.trim();
     if (!identifier || !password) {
       setError("Enter your email or username and password.");
       return;
     }
 
-    setLoading(true);
+    setPending("password");
     setError("");
 
     try {
@@ -581,152 +545,104 @@ function AuthScreen({ onStartedSignIn }: { onStartedSignIn: () => void }) {
         refresh_token: result.session.refresh_token,
       });
       if (sessionError) throw sessionError;
-      onStartedSignIn();
     } catch (authError) {
-      setLoading(false);
+      setPending(null);
       setError(authError instanceof Error ? authError.message : "Invalid login credentials.");
     }
   }
 
   return (
-    <main className="app-shell theme-morning welcome-shell">
-      <WelcomeBackdrop />
-      <motion.section
-        className="auth-panel welcome-panel"
-        initial={{ opacity: 0, y: 16 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.45 }}
-      >
-        <div className="welcome-mark">
-          <BookOpen className="brand-mark" />
-          <Sparkles />
-        </div>
-        <span className="welcome-kicker">Private AI journal</span>
-        <h1>MangDiary</h1>
-        <p>Store your dreams, capture daily memories, and let AI turn each entry into gentle insight you can revisit over time.</p>
-        <div className="welcome-value-grid" aria-label="MangDiary features">
-          <WelcomeValue icon={<Moon />} title="Dream Library" body="Save dreams the moment you wake and keep them in your private account." />
-          <WelcomeValue icon={<Sparkles />} title="Daily Analysis" body="Generate clean AI insight cards for dreams, moods, symbols, and themes." />
-          <WelcomeValue icon={<BookOpen />} title="Pattern Memory" body="Look back across days, weeks, and months to notice what keeps returning." />
-        </div>
-        <div className="welcome-actions">
-          <div className="email-login">
+    <main className="app-shell theme-morning sign-in-shell">
+      <section className="auth-panel sign-in-panel" aria-labelledby="sign-in-title">
+        <header className="sign-in-heading">
+          <div>
+            <BookOpen className="brand-mark" aria-hidden="true" />
+            <h1 id="sign-in-title">MangDiary</h1>
+          </div>
+          <p>Sign in to your diary.</p>
+        </header>
+        <form className="sign-in-form" onSubmit={(event) => {
+          event.preventDefault();
+          void signInWithPassword();
+        }}>
+          <label className="sign-in-field">
+            Email or username
             <input
               value={loginIdentifier}
               onChange={(event) => setLoginIdentifier(event.target.value)}
-              placeholder="Email or username"
               type="text"
               autoComplete="username"
+              autoCapitalize="none"
+              spellCheck={false}
+              required
+              readOnly={pending !== null}
             />
+          </label>
+          <label className="sign-in-field">
+            Password
             <input
               value={password}
               onChange={(event) => setPassword(event.target.value)}
-              placeholder="Password"
               type="password"
               autoComplete="current-password"
-              onKeyDown={(event) => {
-                if (event.key === "Enter") void signInWithPassword();
-              }}
+              required
+              readOnly={pending !== null}
             />
-            <button type="button" onClick={signInWithPassword} disabled={loading}>
-              {loading ? "Signing in..." : "Sign in"}
-            </button>
-          </div>
-          <button className="google-button" type="button" onClick={signInWithGoogle} disabled={loading}>
-            <span className="google-g">G</span>
-            {loading ? "Opening Google..." : "Continue with Google"}
+          </label>
+          <button className="sign-in-submit" type="submit" disabled={pending !== null}>
+            {pending === "password" ? "Signing in..." : "Sign in"}
           </button>
-          {error ? <span className="form-error">{error}</span> : null}
-        </div>
-        <small>Your entries are saved under your authenticated Supabase user ID.</small>
-      </motion.section>
+        </form>
+        <span className="sign-in-divider" aria-hidden="true">or</span>
+        <button className="google-button" type="button" onClick={signInWithGoogle} disabled={pending !== null}>
+          <span className="google-g" aria-hidden="true">G</span>
+          {pending === "google" ? "Opening Google..." : "Continue with Google"}
+        </button>
+        {error ? <p className="form-error" role="alert">{error}</p> : null}
+      </section>
       <LegalFooter />
     </main>
-  );
-}
-
-function WelcomeScreen({ user, onContinue }: { user: User; onContinue: () => void }) {
-  return (
-    <main className="app-shell theme-morning welcome-shell">
-      <WelcomeBackdrop />
-      <motion.section
-        className="auth-panel welcome-panel"
-        initial={{ opacity: 0, y: 16 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.45 }}
-      >
-        <div className="welcome-mark">
-          <BookOpen className="brand-mark" />
-          <Sparkles />
-        </div>
-        <span className="welcome-kicker">Welcome back</span>
-        <h1>MangDiary</h1>
-        <p>Your private dream and diary space is ready. Open it to write, analyze, and revisit your inner patterns.</p>
-        <div className="welcome-value-grid" aria-label="MangDiary features">
-          <WelcomeValue icon={<Moon />} title="Dream Library" body="Your saved dreams stay connected to your own account." />
-          <WelcomeValue icon={<Sparkles />} title="Daily Analysis" body="Reflect on today's entry with AI insight cards." />
-          <WelcomeValue icon={<BookOpen />} title="Pattern Memory" body="Review weekly and monthly themes as your diary grows." />
-        </div>
-        <div className="welcome-actions">
-          <button className="google-button" type="button" onClick={onContinue}>
-            Open diary
-          </button>
-        </div>
-        <small>{user.email ? `Signed in as ${user.email}` : "Signed in with Google"}</small>
-      </motion.section>
-      <LegalFooter />
-    </main>
-  );
-}
-
-function WelcomeBackdrop() {
-  return (
-    <div className="welcome-backdrop" aria-hidden="true">
-      <span />
-      <span />
-      <span />
-    </div>
-  );
-}
-
-function WelcomeValue({ icon, title, body }: { icon: JSX.Element; title: string; body: string }) {
-  return (
-    <article className="welcome-value">
-      {icon}
-      <div>
-        <h2>{title}</h2>
-        <p>{body}</p>
-      </div>
-    </article>
   );
 }
 
 function JournalApp({ user }: { user: User }) {
   const today = isoToday();
+  const newDraftKey = `lumora-draft-new-${user.id}`;
   const editorRef = useRef<HTMLTextAreaElement>(null);
-  const saveTimerRef = useRef<number | null>(null);
+  const archiveHeadingRef = useRef<HTMLHeadingElement>(null);
+  const archiveRowRef = useRef<HTMLButtonElement | null>(null);
+  const saveRequestRef = useRef<Promise<boolean> | null>(null);
+  const switchingEditorRef = useRef(false);
   const dailyReflectionRef = useRef("");
-  const timelineGestureRef = useRef<{ id: string; x: number; y: number; longPressTimer: number | null } | null>(null);
-  const suppressTimelineOpenRef = useRef("");
-  const handledDateSelectionRef = useRef("");
-  const openedInitialBlankRef = useRef(false);
+  const deletingEntryRef = useRef<string | null>(null);
   const lastAnalyzedRef = useRef("");
   const accessTokenRef = useRef("");
-  const chatPollingRef = useRef(false);
+  const dreamMatchAttemptRef = useRef(0);
+  const chatAttemptRef = useRef(0);
+  const circleIdRef = useRef<string | null>(null);
+  const sendingChatRef = useRef(false);
   const notificationsPollingRef = useRef(false);
+  const inboxLoadRef = useRef(0);
+  const inboxRpcMissingRef = useRef(false);
+  const inboxReadRequestsRef = useRef(new Set<string>());
+  const activityOpenRef = useRef(0);
   const dreamMatchRunInFlightRef = useRef<Set<string>>(new Set());
   const [autoTheme, setAutoTheme] = useState(themeForTime());
   const theme = autoTheme;
   const [entry, setEntry] = useState<JournalEntry | null>(null);
-  const [content, setContent] = useState("");
+  const [content, setContent] = useState(() => localStorage.getItem(newDraftKey) ?? "");
+  const editorContentRef = useRef(content);
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [entries, setEntries] = useState<JournalEntry[]>([]);
   const [query, setQuery] = useState("");
   const [entryFilter, setEntryFilter] = useState<EntryFilter>("daily");
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilter>("all");
   const [commandView, setCommandView] = useState<CommandView>("archive");
   const [timelineOpen, setTimelineOpen] = useState(false);
-  const [deleteActionId, setDeleteActionId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<JournalEntry | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState("");
+  const deletingActiveEntry = Boolean(entry && entry.id === deletingId);
   const [selectedDate, setSelectedDate] = useState(today);
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
   const [insight, setInsight] = useState<EntryInsight>(emptyInsight);
@@ -741,11 +657,13 @@ function JournalApp({ user }: { user: User }) {
   const [rangeInsightFilter, setRangeInsightFilter] = useState<EntryFilter | null>(null);
   const [rangeInsightState, setRangeInsightState] = useState<"idle" | "reflecting" | "error">("idle");
   const [rangeInsightError, setRangeInsightError] = useState("");
+  const rangeInsightRequest = useRef(0);
   const [issue, setIssue] = useState<AppIssue | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [profileForm, setProfileForm] = useState<ProfileForm>(() => profileFormFromUser(user));
-  const [profileState, setProfileState] = useState<"idle" | "loading" | "saving" | "saved" | "error">("idle");
+  const [profileState, setProfileState] = useState<"idle" | "loading" | "saving" | "error">("loading");
+  const [profileSaveSection, setProfileSaveSection] = useState<ProfileSaveSection | null>(null);
   const [profileError, setProfileError] = useState("");
   const [avatarState, setAvatarState] = useState<"idle" | "uploading" | "error">("idle");
   const [avatarError, setAvatarError] = useState("");
@@ -754,6 +672,10 @@ function JournalApp({ user }: { user: User }) {
   const [passwordError, setPasswordError] = useState("");
   const [matchesOpen, setMatchesOpen] = useState(false);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [inboxError, setInboxError] = useState("");
+  const [inboxLoaded, setInboxLoaded] = useState(false);
+  const [activityLoadingId, setActivityLoadingId] = useState<string | null>(null);
+  const [activityError, setActivityError] = useState("");
   const [socialStage, setSocialStage] = useState<SocialStage>("none");
   const [shareAnonymously, setShareAnonymously] = useState(true);
   const [activeDreamMatch, setActiveDreamMatch] = useState<ActiveDreamMatch | null>(null);
@@ -764,9 +686,20 @@ function JournalApp({ user }: { user: User }) {
   const [circleError, setCircleError] = useState("");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatDraft, setChatDraft] = useState("");
+  const [chatMinimized, setChatMinimized] = useState(false);
+  const [chatSending, setChatSending] = useState(false);
   const [archiveEntry, setArchiveEntry] = useState<JournalEntry | null>(null);
-  const [archiveShareState, setArchiveShareState] = useState<ArchiveShareState>("idle");
-  const [archiveShareError, setArchiveShareError] = useState("");
+  const [archiveDetail, setArchiveDetail] = useState<ArchiveDetail | null>(null);
+
+  const archive = useJournalArchive({
+    userId: user.id,
+    enabled: timelineOpen && commandView === "archive",
+    search: query.trim(),
+    startDate: archiveFilter === "all" ? null : entryFilterStartDate(archiveFilter, today),
+    today,
+  });
+  const rangeStart = entryFilterStartDate(entryFilter, today);
+  const range = useJournalRange(user.id, rangeStart, today, timelineOpen && commandView !== "archive", entries);
 
   useEffect(() => {
     const timer = window.setInterval(() => setAutoTheme(themeForTime()), 60_000);
@@ -777,70 +710,75 @@ function JournalApp({ user }: { user: User }) {
     document.body.dataset.theme = theme;
   }, [theme]);
 
-  const loadProfile = useCallback(async () => {
-    setProfileState("loading");
-    const { data, error } = await supabase.from("profiles").select("*").eq("id", user.id).maybeSingle();
-
-    if (error) {
-      setProfileState("error");
-      setProfileError(profileIssue(error.message));
-      setProfileForm(profileFormFromUser(user));
-      return;
-    }
-
-    const nextProfile = (data as UserProfile | null) || null;
-    setProfile(nextProfile);
-    setProfileForm(profileFormFromUser(user, nextProfile));
-    setProfileError("");
-    setProfileState("idle");
-  }, [user]);
-
   useEffect(() => {
-    void loadProfile();
-  }, [loadProfile]);
+    let active = true;
+    void (async () => {
+      try {
+        const { data, error } = await supabase.from("profiles").select("*").eq("id", user.id).maybeSingle();
+        if (!active) return;
+        if (error) throw error;
+
+        const nextProfile = (data as UserProfile | null) || null;
+        setProfile(nextProfile);
+        setProfileForm(profileFormFromUser(user, nextProfile));
+        setProfileState("idle");
+      } catch (error) {
+        if (!active) return;
+        setProfileState("error");
+        setProfileError(profileIssue(profileErrorMessage(error)));
+      }
+    })();
+    return () => { active = false; };
+    // Auth metadata refreshes must not reset edits to this account's settings.
+  }, [user.id]);
 
   const loadNotifications = useCallback(async () => {
-    const { data, error } = await supabase
-      .from("notifications")
-      .select("id, type, title, body, is_read, related_match_id, related_entry_id, created_at")
-      .eq("user_id", user.id)
-      .order("created_at", { ascending: false })
-      .limit(25)
-      .returns<DbNotification[]>();
+    const requestId = ++inboxLoadRef.current;
+    const apply = (rows: DbNotification[]) => {
+      if (requestId !== inboxLoadRef.current) return;
+      setNotifications(rows.map(notificationFromDb).map((item) => inboxReadRequestsRef.current.has(item.id) ? { ...item, unreadCount: 0 } : item));
+      setInboxError("");
+      setInboxLoaded(true);
+    };
 
-    if (error) {
-      setNotifications([]);
-      return;
+    try {
+      if (!inboxRpcMissingRef.current) {
+        const { data, error } = await supabase.rpc("get_mangdiary_inbox");
+        if (!error) {
+          if (!Array.isArray(data)) throw new Error("Unexpected inbox response.");
+          apply(data as DbNotification[]);
+          return;
+        }
+        if (error.code !== "PGRST202") throw error;
+        inboxRpcMissingRef.current = true;
+      }
+
+      const query = () => supabase.from("notifications")
+        .select("id, type, title, body, is_read, related_match_id, related_entry_id, created_at")
+        .eq("user_id", user.id)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false });
+      const results = await Promise.all([
+        query().eq("type", "dream_match").limit(50).returns<DbNotification[]>(),
+        query().eq("type", "message").limit(100).returns<DbNotification[]>(),
+        query().not("type", "in", "(dream_match,message)").limit(30).returns<DbNotification[]>(),
+      ]);
+      if (results.some((result) => result.error)) throw new Error("Could not read the inbox.");
+
+      const rows = results.flatMap((result) => result.data ?? [])
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id.localeCompare(a.id));
+      const matchIds = [...new Set(rows.flatMap((item) => item.related_match_id ? [item.related_match_id] : []))];
+      const { data: matches } = matchIds.length
+        ? await supabase.from("dream_matches").select("id, user_a_id, entry_a_id, entry_b_id, consent_a, consent_b, share_a_entry_id, share_b_entry_id")
+          .in("id", matchIds).returns<DbNotificationMatch[]>()
+        : { data: [] };
+      apply(groupLegacyInbox(rows, matches ?? [], user.id));
+    } catch {
+      if (requestId === inboxLoadRef.current) {
+        setInboxError("Could not load the inbox.");
+        setInboxLoaded(true);
+      }
     }
-
-    const nextNotifications = (data || []).map(notificationFromDb);
-    const matchIds = Array.from(
-      new Set(
-        nextNotifications
-          .filter((item) => item.type === "dream_match" && item.relatedMatchId)
-          .map((item) => item.relatedMatchId as string),
-      ),
-    );
-
-    if (matchIds.length) {
-      const { data: matches } = await supabase
-        .from("dream_matches")
-        .select("id, user_a_id, user_b_id")
-        .in("id", matchIds)
-        .returns<DbNotificationMatch[]>();
-      const pairKeyByMatchId = new Map((matches || []).map((match) => [match.id, dreamerPairKey(match.user_a_id, match.user_b_id)]));
-      setNotifications(
-        dedupeNotifications(
-          nextNotifications.map((item) => ({
-            ...item,
-            matchPairKey: item.relatedMatchId ? pairKeyByMatchId.get(item.relatedMatchId) : undefined,
-          })),
-        ),
-      );
-      return;
-    }
-
-    setNotifications(dedupeNotifications(nextNotifications));
   }, [user.id]);
 
   useEffect(() => {
@@ -898,13 +836,30 @@ function JournalApp({ user }: { user: User }) {
     setEntries((data as JournalEntry[]) || []);
   }, [user.id]);
 
-  const applyEntry = useCallback((nextEntry: JournalEntry) => {
-    const draft = localStorage.getItem(draftKeyFor(nextEntry.id));
-    handledDateSelectionRef.current = nextEntry.entry_date;
+  const nextEntryIndex = useCallback(async (entryDate: string) => {
+    const { data, error } = await supabase
+      .from("journal_entries")
+      .select("entry_index")
+      .eq("user_id", user.id)
+      .eq("entry_date", entryDate)
+      .order("entry_index", { ascending: false })
+      .limit(1);
+    if (error) throw new Error(error.message);
+
+    const latest = data?.[0] as Pick<JournalEntry, "entry_index"> | undefined;
+    return (latest?.entry_index || 0) + 1;
+  }, [user.id]);
+
+  const updateEditorContent = useCallback((value: string) => {
+    editorContentRef.current = value;
+    setContent(value);
+  }, []);
+
+  const applyEntry = useCallback((nextEntry: JournalEntry, currentDraft = localStorage.getItem(draftKeyFor(nextEntry.id))) => {
     setEntry(nextEntry);
     setSelectedEntryId(nextEntry.id);
     setSelectedDate(nextEntry.entry_date);
-    setContent(draft ?? nextEntry.content ?? "");
+    updateEditorContent(currentDraft ?? nextEntry.content ?? "");
     setInsight({
       summary: nextEntry.summary || "",
       reflection: nextEntry.reflection || "",
@@ -915,10 +870,10 @@ function JournalApp({ user }: { user: User }) {
       cards: buildStoredInsightCards(nextEntry),
     });
     setIssue(null);
-  }, []);
+  }, [updateEditorContent]);
 
   const loadEntryForDate = useCallback(
-    async (entryDate: string) => {
+    async (entryDate: string, canReplaceEditor: () => boolean = () => true) => {
       const { data, error } = await supabase
         .from("journal_entries")
         .select("*")
@@ -931,49 +886,31 @@ function JournalApp({ user }: { user: User }) {
 
       if (error) {
         setIssue(databaseIssue(error.message));
-        setSaveState("error");
         return;
       }
       if (data) {
-        applyEntry(data as JournalEntry);
+        if (canReplaceEditor()) applyEntry(data as JournalEntry);
         return;
       }
 
-      const { data: created, error: createError } = await supabase
-        .from("journal_entries")
-        .insert({ user_id: user.id, entry_date: entryDate, entry_index: await nextEntryIndex(entryDate), content: "" })
-        .select("*")
-        .single();
-
-      if (createError) {
-        setIssue(databaseIssue(createError.message));
-        setSaveState("error");
-        return;
-      }
-
-      if (created) {
-        const createdEntry = created as JournalEntry;
-        localStorage.removeItem(draftKeyFor(createdEntry.id));
-        applyEntry(createdEntry);
-        setIssue(null);
+      if (!canReplaceEditor()) return;
+      try {
+        const entryIndex = await nextEntryIndex(entryDate);
+        if (!canReplaceEditor()) return;
+        const { data: created, error: createError } = await supabase
+          .from("journal_entries")
+          .insert({ user_id: user.id, entry_date: entryDate, entry_index: entryIndex, content: "" })
+          .select("*")
+          .single();
+        if (createError) throw new Error(createError.message);
+        if (created && canReplaceEditor()) applyEntry(created as JournalEntry);
         await loadEntries();
+      } catch (error) {
+        setIssue(databaseIssue(error instanceof Error ? error.message : "Could not open today's entry."));
       }
     },
-    [applyEntry, loadEntries, user.id],
+    [applyEntry, loadEntries, nextEntryIndex, user.id],
   );
-
-  useEffect(() => {
-    if (!openedInitialBlankRef.current && selectedDate === today) {
-      openedInitialBlankRef.current = true;
-      window.setTimeout(() => editorRef.current?.focus(), 150);
-      return;
-    }
-    if (handledDateSelectionRef.current === selectedDate) {
-      handledDateSelectionRef.current = "";
-      return;
-    }
-    loadEntryForDate(selectedDate);
-  }, [loadEntryForDate, selectedDate]);
 
   useEffect(() => {
     loadEntries();
@@ -992,104 +929,89 @@ function JournalApp({ user }: { user: User }) {
     setMemory(found || null);
   }, [entries]);
 
-  const persist = useCallback(
-    async (nextContent = content, quiet = false) => {
-      if (!entry) {
-        if (!nextContent.trim()) {
-          setSaveState("idle");
-          return;
+  const persist = useCallback((): Promise<boolean> => {
+    if (entry && deletingEntryRef.current === entry.id) return Promise.resolve(false);
+    if (saveRequestRef.current) return saveRequestRef.current;
+    const nextContent = editorContentRef.current;
+    if (entry ? nextContent === entry.content : !nextContent.trim()) return Promise.resolve(true);
+
+    setSaveState("saving");
+    const request = (async () => {
+      try {
+        const table = supabase.from("journal_entries");
+        const write = entry
+          ? table.update({ content: nextContent, updated_at: new Date().toISOString() }).eq("id", entry.id).eq("user_id", user.id)
+          : table.insert({ user_id: user.id, entry_date: today, entry_index: await nextEntryIndex(today), content: nextContent });
+        const { data, error } = await write.select("*").single();
+        if (error || !data) throw new Error(error?.message || "No saved entry was returned. Try saving again.");
+
+        const savedEntry = data as JournalEntry;
+        const latestContent = editorContentRef.current;
+        const hasNewEdits = latestContent !== nextContent;
+        const key = draftKeyFor(savedEntry.id);
+        if (hasNewEdits) localStorage.setItem(key, latestContent);
+        else localStorage.removeItem(key);
+
+        if (entry) {
+          setEntry(savedEntry);
+        } else {
+          applyEntry(savedEntry, latestContent);
+          localStorage.removeItem(newDraftKey);
         }
 
-        if (!quiet) setSaveState("saving");
-        const { data, error } = await supabase
-          .from("journal_entries")
-          .insert({ user_id: user.id, entry_date: today, entry_index: await nextEntryIndex(today), content: nextContent })
-          .select("*")
-          .single();
-
-        if (error) {
-          setSaveState("error");
-          setIssue(databaseIssue(error.message));
-          return;
-        }
-
-        const createdEntry = data as JournalEntry;
-        applyEntry(createdEntry);
-        setSaveState("saved");
+        setSaveState(hasNewEdits ? "saving" : "saved");
         setIssue(null);
-        await loadEntries();
-        void runDreamMatchForEntry(createdEntry.id, nextContent);
-        return;
-      }
-      if (!quiet) setSaveState("saving");
-      const shouldRunImmediateMatch = wordCount(entry.content) < 8 && wordCount(nextContent) >= 8;
-      localStorage.setItem(draftKeyFor(entry.id), nextContent);
-      const { data, error } = await supabase
-        .from("journal_entries")
-        .update({ content: nextContent, updated_at: new Date().toISOString() })
-        .eq("id", entry.id)
-        .eq("user_id", user.id)
-        .select("*")
-        .single();
-
-      if (error) {
+        void loadEntries();
+        if (!entry || wordCount(entry.content) < 8) void runDreamMatchForEntry(savedEntry.id, nextContent);
+        return !hasNewEdits;
+      } catch (error) {
         setSaveState("error");
-        setIssue(databaseIssue(error.message));
-        return;
+        setIssue(databaseIssue(error instanceof Error ? error.message : "Try saving your draft again."));
+        return false;
       }
+    })();
 
-      setEntry(data as JournalEntry);
-      setSaveState("saved");
-      setIssue(null);
-      localStorage.removeItem(draftKeyFor(entry.id));
-      await loadEntries();
-      if (shouldRunImmediateMatch) void runDreamMatchForEntry(entry.id, nextContent);
-    },
-    [applyEntry, content, entry, loadEntries, today, user.id],
-  );
+    saveRequestRef.current = request.finally(() => { saveRequestRef.current = null; });
+    return saveRequestRef.current;
+  }, [applyEntry, entry, loadEntries, newDraftKey, nextEntryIndex, today, user.id]);
 
   useEffect(() => {
-    if (!entry) {
-      if (!content.trim()) {
-        setSaveState("idle");
-        return;
-      }
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      setSaveState("saving");
-      saveTimerRef.current = window.setTimeout(() => persist(content), 1200);
-      return () => {
-        if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      };
-    }
-    if (content === entry.content) {
-      localStorage.removeItem(draftKeyFor(entry.id));
-      setSaveState("saved");
+    if (deletingActiveEntry) return;
+    const key = entry ? draftKeyFor(entry.id) : newDraftKey;
+    const hasEdits = entry ? content !== entry.content : Boolean(content.trim());
+    if (!hasEdits && !saveRequestRef.current) {
+      localStorage.removeItem(key);
+      setSaveState(entry ? "saved" : "idle");
       return;
     }
-    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+
+    localStorage.setItem(key, content);
     setSaveState("saving");
-    localStorage.setItem(draftKeyFor(entry.id), content);
-    saveTimerRef.current = window.setTimeout(() => persist(content), 1200);
-    return () => {
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    };
-  }, [content, entry, persist]);
+    const timer = window.setTimeout(() => void persist(), 1200);
+    return () => window.clearTimeout(timer);
+  }, [content, deletingActiveEntry, entry, newDraftKey, persist]);
 
   useEffect(() => {
     const flush = () => {
-      if (entry && content !== entry.content) {
-        localStorage.setItem(draftKeyFor(entry.id), content);
+      const latestContent = editorContentRef.current;
+      if (!entry) {
+        if (latestContent.trim()) localStorage.setItem(newDraftKey, latestContent);
+      } else if (latestContent !== entry.content) {
+        if (deletingEntryRef.current === entry.id) return;
+        localStorage.setItem(draftKeyFor(entry.id), latestContent);
+        if (saveRequestRef.current) return;
         navigator.sendBeacon?.(
           "/api/beacon-save",
-          JSON.stringify({ id: entry.id, userId: user.id, content, accessToken: accessTokenRef.current }),
+          JSON.stringify({ id: entry.id, userId: user.id, content: latestContent, accessToken: accessTokenRef.current }),
         );
       }
     };
     window.addEventListener("beforeunload", flush);
     return () => window.removeEventListener("beforeunload", flush);
-  }, [content, entry, user.id]);
+  }, [entry, newDraftKey, user.id]);
 
   useEffect(() => {
+    if (entries.length === 0) return;
     const runKey = `mangdiary-daily-reflection-${user.id}-${today}`;
     if (dailyReflectionRef.current === runKey || localStorage.getItem(runKey) === "done") return;
 
@@ -1153,70 +1075,28 @@ function JournalApp({ user }: { user: User }) {
   }, [entries]);
 
   const insertSpeech = useCallback((text: string) => {
-    setContent((current) => `${current}${current.endsWith(" ") || current.length === 0 ? "" : " "}${text}`);
-  }, []);
+    const current = editorContentRef.current;
+    updateEditorContent(`${current}${current.endsWith(" ") || current.length === 0 ? "" : " "}${text}`);
+  }, [updateEditorContent]);
 
   const speech = useSpeechRecognition(insertSpeech);
 
-  const rangeEntries = useMemo(() => {
-    const source = entries.map((item) =>
-      item.id === entry?.id
-        ? {
-            ...item,
-            content,
-            summary: insight.summary || item.summary,
-            reflection: insight.reflection || item.reflection,
-            mood: insight.mood || item.mood,
-            themes: insight.themes.length ? insight.themes : item.themes,
-          }
-        : item,
-    );
-
-    if (entry && !source.some((item) => item.id === entry.id)) {
-      source.unshift({
-        ...entry,
-        content,
-        summary: insight.summary || entry.summary,
-        reflection: insight.reflection || entry.reflection,
-        mood: insight.mood || entry.mood,
-        themes: insight.themes.length ? insight.themes : entry.themes,
-      });
+  const archiveGroups = useMemo(() => {
+    const groups = new Map<string, JournalEntry[]>();
+    for (const item of archive.rows) {
+      const day = groups.get(item.entry_date);
+      if (day) day.push(item);
+      else groups.set(item.entry_date, [item]);
     }
+    return Array.from(groups);
+  }, [archive.rows]);
 
-    return source.filter((item) => isEntryInFilter(item.entry_date, entryFilter));
-  }, [content, entries, entry, entryFilter, insight]);
-
-  const filteredEntries = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return rangeEntries.filter((item) => {
-      const matchesSearch = !needle || entryMatchesQuery(item, needle, entries);
-      return matchesSearch;
-    });
-  }, [entries, query, rangeEntries]);
-
-  const rangeAnalytics = useMemo(() => buildRangeAnalytics(rangeEntries, entryFilter), [entryFilter, rangeEntries]);
+  const rangeAnalytics = useMemo(() => buildRangeAnalytics(range.rows, rangeStart, today), [range.rows, rangeStart, today]);
 
   const selectedShareDream = activeDreamMatch?.yourDream;
   const matchedOtherDream = activeDreamMatch?.theirDream;
-  const inboxItems = notifications;
-  const unreadMatchCount = inboxItems.filter((item) => !item.isRead).length;
+  const unreadInboxCount = notifications.filter((item) => item.unreadCount > 0).length;
   const canGenerateMemoryImage = content.trim().length >= 40;
-
-  async function nextEntryIndex(entryDate: string) {
-    const sameDayEntries = entries.filter((item) => item.entry_date === entryDate);
-    if (sameDayEntries.length > 0) return Math.max(...sameDayEntries.map((item) => item.entry_index || 1)) + 1;
-
-    const { data } = await supabase
-      .from("journal_entries")
-      .select("entry_index")
-      .eq("user_id", user.id)
-      .eq("entry_date", entryDate)
-      .order("entry_index", { ascending: false })
-      .limit(1);
-
-    const latest = data?.[0] as Pick<JournalEntry, "entry_index"> | undefined;
-    return (latest?.entry_index || 0) + 1;
-  }
 
   async function refreshInsight(manual: boolean) {
     if (!entry || content.trim().length < 40) {
@@ -1272,8 +1152,9 @@ function JournalApp({ user }: { user: User }) {
   }
 
   async function runRangeInsights() {
-    setCommandView("insights");
-    const prompt = buildRangeInsightPrompt(rangeEntries, entryFilter);
+    if (range.status !== "ready") return;
+    const request = ++rangeInsightRequest.current;
+    const prompt = buildRangeInsightPrompt(range.rows, entryFilter);
 
     if (!prompt) {
       setRangeInsightState("error");
@@ -1286,32 +1167,41 @@ function JournalApp({ user }: { user: User }) {
     setRangeInsightState("reflecting");
     setRangeInsightError("");
     setRangeInsightFilter(entryFilter);
+    setRangeInsight(emptyInsight);
 
     try {
       const nextInsight = await analyzeEntry(prompt);
+      if (request !== rangeInsightRequest.current) return;
       if (!nextInsight) throw new Error("Range reading could not be generated.");
       setRangeInsight(nextInsight);
       setRangeInsightState("idle");
     } catch (error) {
+      if (request !== rangeInsightRequest.current) return;
       setRangeInsightState("error");
       setRangeInsightError(error instanceof Error ? error.message : "Range reading could not be generated.");
     }
   }
 
-  async function markNotificationRead(id: string) {
-    setNotifications((current) => current.map((item) => (item.id === id ? { ...item, isRead: true } : item)));
-    await supabase.from("notifications").update({ is_read: true }).eq("id", id).eq("user_id", user.id);
-    await loadNotifications();
-  }
+  async function markNotificationRead(item: AppNotification) {
+    if (!item.unreadCount || inboxReadRequestsRef.current.has(item.id)) return;
+    inboxReadRequestsRef.current.add(item.id);
+    setNotifications((current) => current.map((row) => row.id === item.id ? { ...row, unreadCount: 0 } : row));
 
-  async function markMatchNotificationsRead(matchId: string) {
-    setNotifications((current) => current.map((item) => (item.relatedMatchId === matchId ? { ...item, isRead: true } : item)));
-    await supabase
-      .from("notifications")
-      .update({ is_read: true })
-      .eq("user_id", user.id)
-      .eq("related_match_id", matchId);
-    await loadNotifications();
+    try {
+      const update = supabase.from("notifications").update({ is_read: true }).eq("user_id", user.id).eq("type", item.type);
+      if (item.type === "message" && item.relatedMatchId) {
+        update.eq("related_match_id", item.relatedMatchId).lte("created_at", item.createdAt);
+      } else {
+        update.in("id", item.unreadMatchIds.length ? item.unreadMatchIds : [item.id]);
+      }
+      const { error } = await update;
+      if (error) throw error;
+    } catch {
+      setNotifications((current) => current.map((row) => row.id === item.id ? item : row));
+    } finally {
+      inboxReadRequestsRef.current.delete(item.id);
+      await loadNotifications();
+    }
   }
 
   async function runDreamMatchForEntry(entryId: string, savedContent: string) {
@@ -1341,7 +1231,7 @@ function JournalApp({ user }: { user: User }) {
   }
 
   async function loadDreamMatch(matchId: string | null): Promise<ActiveDreamMatch | null> {
-    if (dreamMatchState === "loading") return activeDreamMatch;
+    const attempt = ++dreamMatchAttemptRef.current;
     if (!matchId) {
       setDreamMatchState("empty");
       return null;
@@ -1363,12 +1253,13 @@ function JournalApp({ user }: { user: User }) {
         body: JSON.stringify({ matchId }),
       });
       const result = await readJsonResponse<{ match?: ActiveDreamMatch | null; error?: string }>(response);
+      if (attempt !== dreamMatchAttemptRef.current) return null;
       if (!response.ok || result.error) throw new Error(result.error || "Dream match could not be opened.");
 
       if (!result.match) {
         setActiveDreamMatch(null);
         setDreamMatchState("empty");
-        await loadNotifications();
+        void loadNotifications();
         return null;
       }
 
@@ -1376,44 +1267,78 @@ function JournalApp({ user }: { user: User }) {
       setActiveDreamMatch(match);
       setShareAnonymously(match.currentUserAnonymous);
       setDreamMatchState("ready");
-      await loadNotifications();
+      void loadNotifications();
       return match;
     } catch (error) {
+      if (attempt !== dreamMatchAttemptRef.current) return null;
       setDreamMatchState("error");
       setDreamMatchError(error instanceof Error ? error.message : "Dream match could not be opened.");
-      await loadNotifications();
+      void loadNotifications();
       return null;
     }
   }
 
   function openMatchesDrawer() {
+    setActivityError("");
     setMatchesOpen(true);
     setTimelineOpen(false);
-    setProfileOpen(false);
+    closeProfile();
     void loadNotifications();
   }
 
-  async function openDreamMatchFlow(notificationId: string) {
-    const notification = notifications.find((item) => item.id === notificationId);
+  function closeMatchesDrawer() {
+    activityOpenRef.current++;
+    setActivityLoadingId(null);
+    setActivityError("");
     setMatchesOpen(false);
+  }
+
+  async function openActivityEntry(item: AppNotification, opener: HTMLButtonElement) {
+    if (!item.relatedEntryId) return;
+    const attempt = ++activityOpenRef.current;
+    setActivityLoadingId(item.id);
+    setActivityError("");
+
+    try {
+      const { data, error } = await supabase.from("journal_entries").select("*")
+        .eq("id", item.relatedEntryId).eq("user_id", user.id).maybeSingle<JournalEntry>();
+      if (attempt !== activityOpenRef.current) return;
+      if (error || !data) {
+        setActivityError(error ? "Could not open this entry. Try again." : "This entry is no longer available.");
+        return;
+      }
+      const detail = item.type === "reflection_ready" ? "reflection" : item.type === "memory_image" ? "image" : null;
+      openDiaryReader(data, opener, detail);
+      void markNotificationRead(item);
+    } catch {
+      if (attempt === activityOpenRef.current) setActivityError("Could not open this entry. Try again.");
+    } finally {
+      if (attempt === activityOpenRef.current) setActivityLoadingId(null);
+    }
+  }
+
+  async function openDreamMatchFlow(notification: AppNotification) {
+    const attempt = resetChatSession();
+    closeMatchesDrawer();
     setSocialStage("consent");
     const match = notification?.relatedMatchId === activeDreamMatch?.id ? activeDreamMatch : await loadDreamMatch(notification?.relatedMatchId || null);
+    if (attempt !== chatAttemptRef.current) return;
     if (!match) {
       setDreamMatchState("empty");
       return;
     }
-    void markNotificationRead(notificationId);
+    void markNotificationRead(notification);
   }
 
-  async function openMessageNotification(notificationId: string) {
-    const notification = notifications.find((item) => item.id === notificationId);
-    setMatchesOpen(false);
+  async function openMessageNotification(notification: AppNotification) {
+    const attempt = resetChatSession();
+    closeMatchesDrawer();
     setCircleState("opening");
     setCircleError("");
-    setChatMessages([]);
     setSocialStage("chat");
 
-    const match = notification?.relatedMatchId === activeDreamMatch?.id ? activeDreamMatch : await loadDreamMatch(notification?.relatedMatchId || null);
+    const match = await loadDreamMatch(notification.relatedMatchId);
+    if (attempt !== chatAttemptRef.current) return;
     if (!match) {
       setDreamMatchState("empty");
       setCircleState("error");
@@ -1421,12 +1346,46 @@ function JournalApp({ user }: { user: User }) {
       return;
     }
 
-    void markNotificationRead(notificationId);
-    await openDreamCircle(match);
+    if (!match.canReadTheirDream) {
+      setCircleState("error");
+      setCircleError("You can chat after both dreamers have agreed to share.");
+      return;
+    }
+
+    try {
+      const { data, error } = await supabase.from("dream_circles").select("id")
+        .eq("related_match_id", match.id).maybeSingle<{ id: string }>();
+      if (attempt !== chatAttemptRef.current) return;
+      if (error || !data) throw new Error("This Dream Circle could not be opened.");
+      circleIdRef.current = data.id;
+      setActiveCircleId(data.id);
+      if (await loadCircleMessages(data.id) && attempt === chatAttemptRef.current) {
+        setCircleState("ready");
+        void markNotificationRead(notification);
+      }
+    } catch {
+      if (attempt !== chatAttemptRef.current) return;
+      setCircleState("error");
+      setCircleError("This Dream Circle could not be opened.");
+    }
   }
 
-  function skipDreamMatch(notificationId: string) {
-    void markNotificationRead(notificationId);
+  function resetChatSession() {
+    dreamMatchAttemptRef.current++;
+    setDreamMatchState(activeDreamMatch ? "ready" : "idle");
+    circleIdRef.current = null;
+    sendingChatRef.current = false;
+    setActiveCircleId(null);
+    setChatMessages([]);
+    setChatDraft("");
+    setChatMinimized(false);
+    setChatSending(false);
+    return ++chatAttemptRef.current;
+  }
+
+  function closeChatFlow(stage: SocialStage = "none") {
+    resetChatSession();
+    setSocialStage(stage);
   }
 
   function openShareChoice() {
@@ -1443,14 +1402,17 @@ function JournalApp({ user }: { user: User }) {
   }
 
   async function loadCircleMessages(circleId: string, options: LoadCircleMessagesOptions = {}) {
+    const attempt = chatAttemptRef.current;
     const { data, error } = await supabase
       .from("circle_messages")
-      .select("id, circle_id, sender_id, content, created_at")
+      .select(circleMessageFields)
       .eq("circle_id", circleId)
-      .order("created_at", { ascending: true })
-      .limit(100)
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(circleMessageLimit)
       .returns<DbCircleMessage[]>();
 
+    if (circleIdRef.current !== circleId || attempt !== chatAttemptRef.current) return false;
     if (error) {
       if (!options.quiet) {
         setCircleState("error");
@@ -1460,43 +1422,26 @@ function JournalApp({ user }: { user: User }) {
       return false;
     }
 
-    const nextMessages = (data || []).map((message) => messageFromDb(message, user.id));
-    if (options.quiet) {
-      setChatMessages((currentMessages) => mergeCircleMessages(currentMessages, nextMessages));
-    } else {
-      setChatMessages(nextMessages);
-    }
+    mergeSavedChatMessages(circleId, data || []);
     if (!options.quiet) setCircleError("");
     return true;
   }
 
-  useEffect(() => {
-    if (socialStage !== "chat" || !activeCircleId) return;
+  const mergeSavedChatMessages = useCallback((circleId: string, messages: DbCircleMessage[]) => {
+    if (circleIdRef.current !== circleId || !messages.length) return;
+    const incoming = messages.filter((message) => message.circle_id === circleId).map((message) => messageFromDb(message, user.id));
+    if (incoming.length) setChatMessages((current) => mergeCircleMessages(current, incoming));
+  }, [user.id]);
 
-    let stopped = false;
-    const pollCircleMessages = async () => {
-      if (stopped || chatPollingRef.current) return;
-      chatPollingRef.current = true;
-      try {
-        await loadCircleMessages(activeCircleId, { quiet: true });
-      } finally {
-        chatPollingRef.current = false;
-      }
-    };
+  useCircleMessageBroadcast(
+    socialStage === "chat" && circleState === "ready" && !chatMinimized ? activeCircleId : null,
+    mergeSavedChatMessages,
+  );
 
-    void pollCircleMessages();
-    const timer = window.setInterval(() => {
-      void pollCircleMessages();
-    }, 1000);
-
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-    };
-  }, [activeCircleId, socialStage, user.id]);
-
-  async function openDreamCircle(matchToOpen = activeDreamMatch) {
+  async function openDreamCircle() {
+    const matchToOpen = activeDreamMatch;
     if (!matchToOpen) return;
+    const attempt = resetChatSession();
     setCircleState("opening");
     setCircleError("");
 
@@ -1523,24 +1468,30 @@ function JournalApp({ user }: { user: User }) {
         }),
       });
       const result = await readJsonResponse<{ circleId?: string; error?: string }>(response);
+      if (attempt !== chatAttemptRef.current) return;
       if (!response.ok || !result.circleId || result.error) throw new Error(result.error || "Dream Circle could not open.");
 
+      circleIdRef.current = result.circleId;
       setActiveCircleId(result.circleId);
-      await markMatchNotificationsRead(matchToOpen.id);
-      await loadDreamMatch(matchToOpen.id);
-      const messagesLoaded = await loadCircleMessages(result.circleId);
-      if (!messagesLoaded) return;
+      const [, messagesLoaded] = await Promise.all([loadDreamMatch(matchToOpen.id), loadCircleMessages(result.circleId)]);
+      if (attempt !== chatAttemptRef.current || !messagesLoaded) return;
       setCircleState("ready");
+      setSocialStage("chat");
     } catch (error) {
+      if (attempt !== chatAttemptRef.current) return;
       setCircleState("error");
       setCircleError(error instanceof Error ? error.message : "Dream Circle could not open.");
     }
   }
 
   async function sendChatMessage() {
+    const attempt = chatAttemptRef.current;
+    const currentCircleId = activeCircleId;
     const nextMessage = chatDraft.trim();
-    if (!nextMessage || !activeCircleId) return;
-    setChatDraft("");
+    if (!nextMessage || !currentCircleId || circleState !== "ready" || sendingChatRef.current) return;
+    sendingChatRef.current = true;
+    setChatSending(true);
+    setCircleError("");
 
     try {
       const { data } = await supabase.auth.getSession();
@@ -1555,138 +1506,93 @@ function JournalApp({ user }: { user: User }) {
         },
         body: JSON.stringify({
           action: "message",
-          circleId: activeCircleId,
+          circleId: currentCircleId,
           content: nextMessage,
         }),
       });
-      const result = await readJsonResponse<{ messageId?: string; error?: string }>(response);
+      const result = await readJsonResponse<{ messageId?: string; message?: DbCircleMessage; error?: string }>(response);
+      if (attempt !== chatAttemptRef.current) return;
       if (!response.ok || result.error) throw new Error(result.error || "Message could not be sent.");
+      setChatDraft((current) => current.trim() === nextMessage ? "" : current);
+      if (result.message) mergeSavedChatMessages(currentCircleId, [result.message]);
+      else await loadCircleMessages(currentCircleId, { quiet: true });
     } catch (error) {
-      setCircleState("error");
-      setCircleError(error instanceof Error ? error.message : "Message could not be sent.");
-      setChatDraft(nextMessage);
-      return;
-    }
-
-    await loadCircleMessages(activeCircleId);
-  }
-
-  function clearTimelineGesture() {
-    if (timelineGestureRef.current?.longPressTimer) {
-      window.clearTimeout(timelineGestureRef.current.longPressTimer);
-    }
-    timelineGestureRef.current = null;
-  }
-
-  function revealDeleteAction(id: string) {
-    setDeleteActionId(id);
-    suppressTimelineOpenRef.current = id;
-  }
-
-  function beginTimelineGesture(id: string, event: PointerEvent) {
-    if (event.pointerType === "mouse" && event.button !== 0) return;
-    clearTimelineGesture();
-    timelineGestureRef.current = {
-      id,
-      x: event.clientX,
-      y: event.clientY,
-      longPressTimer: window.setTimeout(() => revealDeleteAction(id), 560),
-    };
-  }
-
-  function moveTimelineGesture(id: string, event: PointerEvent) {
-    const gesture = timelineGestureRef.current;
-    if (!gesture || gesture.id !== id) return;
-    const deltaX = event.clientX - gesture.x;
-    const deltaY = event.clientY - gesture.y;
-
-    if (Math.abs(deltaX) > 8 || Math.abs(deltaY) > 8) {
-      if (gesture.longPressTimer) {
-        window.clearTimeout(gesture.longPressTimer);
-        gesture.longPressTimer = null;
+      if (attempt === chatAttemptRef.current) setCircleError(error instanceof Error ? error.message : "Message could not be sent.");
+    } finally {
+      if (attempt === chatAttemptRef.current) {
+        sendingChatRef.current = false;
+        setChatSending(false);
       }
     }
-
-    if (deltaX < -44 && Math.abs(deltaY) < 28) {
-      revealDeleteAction(id);
-      clearTimelineGesture();
-    }
-  }
-
-  function endTimelineGesture() {
-    clearTimelineGesture();
   }
 
   async function deleteEntry(target: JournalEntry) {
+    if (deletingEntryRef.current) return;
+    deletingEntryRef.current = target.id;
     setDeletingId(target.id);
-    const { error } = await supabase.from("journal_entries").delete().eq("id", target.id).eq("user_id", user.id);
-    setDeletingId(null);
+    setDeleteError("");
 
-    if (error) {
-      setIssue(databaseIssue(error.message));
-      return;
-    }
+    try {
+      if (target.id === selectedEntryId) await saveRequestRef.current;
+      const { data, error } = await supabase
+        .from("journal_entries")
+        .delete()
+        .eq("id", target.id)
+        .eq("user_id", user.id)
+        .select("id")
+        .maybeSingle();
 
-    localStorage.removeItem(draftKeyFor(target.id));
-    setDeleteActionId(null);
-    setIssue(null);
-    if (archiveEntry?.id === target.id) {
-      setArchiveEntry(null);
-      setArchiveShareState("idle");
-      setArchiveShareError("");
-    }
-
-    const remaining = entries.filter((item) => item.id !== target.id);
-    setEntries(remaining);
-    if (target.id === selectedEntryId) {
-      const nextEntry = remaining[0];
-      if (nextEntry) {
-        applyEntry(nextEntry);
-      } else {
-        setEntry(null);
-        setSelectedEntryId(null);
-        setContent("");
-        await loadEntryForDate(today);
+      if (error || !data) {
+        setDeleteError("Could not delete this entry. Try again.");
+        return;
       }
+
+      setEntries((current) => current.filter((item) => item.id !== target.id));
+      archive.remove(target.id);
+      localStorage.removeItem(draftKeyFor(target.id));
+      if (archiveEntry?.id === target.id) {
+        setArchiveEntry(null);
+      }
+      if (target.id === selectedEntryId) resetEditor();
+      setDeleteTarget(null);
+      window.requestAnimationFrame(() => archiveHeadingRef.current?.focus());
+      void loadEntries();
+    } catch {
+      setDeleteError("Could not delete this entry. Try again.");
+    } finally {
+      deletingEntryRef.current = null;
+      setDeletingId(null);
     }
-    await loadEntries();
   }
 
-  async function openFreshTodayEntry() {
-    if (content.trim() && (!entry || content !== entry.content)) await persist(content, true);
-    handledDateSelectionRef.current = today;
+  function resetEditor() {
     setEntry(null);
     setSelectedEntryId(null);
     setSelectedDate(today);
-    setContent("");
+    updateEditorContent("");
     setInsight(emptyInsight);
     setSaveState("idle");
-    setTimelineOpen(false);
     setIssue(null);
-    window.setTimeout(() => editorRef.current?.focus(), 100);
   }
 
-  async function createNewEntry() {
-    if (content.trim() && (!entry || content !== entry.content)) await persist(content, true);
-    setSaveState("saving");
-    const { data, error } = await supabase
-      .from("journal_entries")
-      .insert({ user_id: user.id, entry_date: today, entry_index: await nextEntryIndex(today), content: "" })
-      .select("*")
-      .single();
-
-    if (error) {
-      setSaveState("error");
-      setIssue(databaseIssue(error.message));
-      return;
+  async function switchEditorAfterSave(openEntry: (canReplaceEditor: () => boolean) => void | Promise<void>) {
+    if (switchingEditorRef.current) return;
+    const startingContent = editorContentRef.current;
+    const canReplaceEditor = () => editorContentRef.current === startingContent;
+    switchingEditorRef.current = true;
+    try {
+      if (await persist() && canReplaceEditor()) await openEntry(canReplaceEditor);
+    } finally {
+      switchingEditorRef.current = false;
     }
+  }
 
-    const nextEntry = data as JournalEntry;
-    applyEntry(nextEntry);
-    setSaveState("saved");
-    setTimelineOpen(false);
-    await loadEntries();
-    window.setTimeout(() => editorRef.current?.focus(), 100);
+  function openFreshTodayEntry() {
+    closeFloatingPanels();
+    void switchEditorAfterSave(() => {
+      resetEditor();
+      window.setTimeout(() => editorRef.current?.focus(), 100);
+    });
   }
 
   async function generateMemoryImage() {
@@ -1735,9 +1641,12 @@ function JournalApp({ user }: { user: User }) {
     link.remove();
   }
 
-  async function saveProfile() {
+  async function saveProfile(section: ProfileSaveSection) {
+    if (profileState === "loading" || profileState === "saving" || avatarState === "uploading") return;
+
+    setProfileSaveSection(section);
     const normalized = normalizeProfileForm(profileForm);
-    const validationError = validateProfileForm(normalized);
+    const validationError = section === "profile" ? validateProfileForm(normalized) : "";
 
     if (validationError) {
       setProfileState("error");
@@ -1748,48 +1657,50 @@ function JournalApp({ user }: { user: User }) {
     setProfileState("saving");
     setProfileError("");
 
-    const { data, error } = await supabase
-      .from("profiles")
-      .upsert(
-        {
-          id: user.id,
+    const changes = section === "privacy"
+      ? { matching_enabled: normalized.matching_enabled }
+      : {
           username: nullableProfileValue(normalized.username),
           display_name: nullableProfileValue(normalized.display_name),
-          avatar_url: nullableProfileValue(profileAvatar(user, profile)),
           bio: nullableProfileValue(normalized.bio),
           instagram_handle: nullableProfileValue(stripHandlePrefix(normalized.instagram_handle)),
           tiktok_handle: nullableProfileValue(stripHandlePrefix(normalized.tiktok_handle)),
           extra_links: buildExtraLinks(normalized),
-          matching_enabled: normalized.matching_enabled,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "id" },
-      )
-      .select("*")
-      .single();
+        };
+    try {
+      const { data, error } = await supabase.from("profiles")
+        .upsert({ id: user.id, ...changes, updated_at: new Date().toISOString() }, { onConflict: "id" })
+        .select("*")
+        .single();
+      if (error) throw error;
 
-    if (error) {
+      const nextProfile = data as UserProfile;
+      setProfile(nextProfile);
+      const savedForm = profileFormFromUser(user, nextProfile);
+      setProfileForm((current) => section === "privacy"
+        ? { ...current, matching_enabled: savedForm.matching_enabled }
+        : { ...savedForm, matching_enabled: current.matching_enabled });
+      setProfileState("idle");
+      closeProfile();
+    } catch (error) {
       setProfileState("error");
-      setProfileError(profileIssue(error.message));
+      setProfileError(profileIssue(profileErrorMessage(error)));
       return;
     }
 
-    const nextProfile = data as UserProfile;
-    setProfile(nextProfile);
-    setProfileForm(profileFormFromUser(user, nextProfile));
-    await supabase.auth.updateUser({
-      data: {
-        display_name: normalized.display_name || undefined,
-        full_name: normalized.display_name || undefined,
-        username: normalized.username || undefined,
-      },
-    });
-    setProfileState("saved");
-    setProfileOpen(false);
-    window.setTimeout(() => setProfileState("idle"), 1400);
+    if (section === "profile") {
+      void supabase.auth.updateUser({
+        data: {
+          display_name: normalized.display_name || undefined,
+          full_name: normalized.display_name || undefined,
+          username: normalized.username || undefined,
+        },
+      });
+    }
   }
 
   async function uploadProfileAvatar(file: File) {
+    if (profileState === "loading" || profileState === "saving" || avatarState === "uploading") return;
     if (!file.type.startsWith("image/")) {
       setAvatarState("error");
       setAvatarError("Choose an image file.");
@@ -1820,14 +1731,7 @@ function JournalApp({ user }: { user: User }) {
         .upsert(
           {
             id: user.id,
-            username: nullableProfileValue(profileForm.username),
-            display_name: nullableProfileValue(profileForm.display_name),
             avatar_url: avatarUrl,
-            bio: nullableProfileValue(profileForm.bio),
-            instagram_handle: nullableProfileValue(stripHandlePrefix(profileForm.instagram_handle)),
-            tiktok_handle: nullableProfileValue(stripHandlePrefix(profileForm.tiktok_handle)),
-            extra_links: buildExtraLinks(profileForm),
-            matching_enabled: profileForm.matching_enabled,
             updated_at: new Date().toISOString(),
           },
           { onConflict: "id" },
@@ -1839,13 +1743,12 @@ function JournalApp({ user }: { user: User }) {
       if (data) {
         const nextProfile = data as UserProfile;
         setProfile(nextProfile);
-        setProfileForm(profileFormFromUser(user, nextProfile));
       }
       await supabase.auth.updateUser({ data: { avatar_url: avatarUrl, picture: avatarUrl } });
       setAvatarState("idle");
     } catch (error) {
       setAvatarState("error");
-      setAvatarError(error instanceof Error ? profileIssue(error.message) : "Profile image could not be uploaded.");
+      setAvatarError(profileIssue(profileErrorMessage(error, "Profile image could not be uploaded.")));
     }
   }
 
@@ -1864,10 +1767,12 @@ function JournalApp({ user }: { user: User }) {
 
     setPasswordState("saving");
     setPasswordError("");
-    const { error } = await supabase.auth.updateUser({ password: nextPassword });
-    if (error) {
+    try {
+      const { error } = await supabase.auth.updateUser({ password: nextPassword });
+      if (error) throw error;
+    } catch (error) {
       setPasswordState("error");
-      setPasswordError(error.message);
+      setPasswordError(profileErrorMessage(error, "Password could not be updated. Try again."));
       return;
     }
 
@@ -1878,70 +1783,52 @@ function JournalApp({ user }: { user: User }) {
 
   function closeFloatingPanels() {
     setTimelineOpen(false);
-    setMatchesOpen(false);
-    setProfileOpen(false);
+    closeMatchesDrawer();
+    closeProfile();
   }
 
-  async function shareArchiveEntry(target: JournalEntry) {
-    setArchiveShareState("sharing");
-    setArchiveShareError("");
+  function closeProfile() {
+    setProfileOpen(false);
+    setPasswordForm({ password: "", confirmPassword: "" });
+    setPasswordError("");
+    if (passwordState !== "saving") setPasswordState("idle");
+  }
 
-    try {
-      const file = await buildDiaryShareFile(target);
-      const sharePayload = {
-        title: entryTitle(target),
-        text: `${entryTitle(target)} • ${longDate(target.entry_date)}`,
-        files: [file],
-      };
+  function closeArchiveReader() {
+    setArchiveEntry(null);
+    setArchiveDetail(null);
+    const opener = archiveRowRef.current;
+    archiveRowRef.current = null;
+    window.requestAnimationFrame(() => opener?.focus({ preventScroll: true }));
+  }
 
-      if (typeof navigator !== "undefined" && "share" in navigator && (!("canShare" in navigator) || navigator.canShare?.(sharePayload))) {
-        await navigator.share(sharePayload);
-      } else {
-        const downloadUrl = URL.createObjectURL(file);
-        const link = document.createElement("a");
-        link.href = downloadUrl;
-        link.download = file.name;
-        document.body.append(link);
-        link.click();
-        link.remove();
-        window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 0);
-      }
-
-      setArchiveShareState("idle");
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") {
-        setArchiveShareState("idle");
-        return;
-      }
-      setArchiveShareState("error");
-      setArchiveShareError(error instanceof Error ? error.message : "This diary image could not be shared.");
+  function openArchiveEntry(item: JournalEntry, opener: HTMLButtonElement) {
+    if (item.entry_date === today) {
+      setTimelineOpen(false);
+      if (item.id !== selectedEntryId) void switchEditorAfterSave(() => applyEntry(item));
+      return;
     }
+    openDiaryReader(item, opener);
+  }
+
+  function openDiaryReader(item: JournalEntry, opener: HTMLButtonElement, detail: ArchiveDetail | null = null) {
+    archiveRowRef.current = opener;
+    setArchiveDetail(detail);
+    setArchiveEntry(item);
   }
 
   return (
-    <main className={`app-shell theme-${theme}`}>
+    <main className={`app-shell theme-${theme}${socialStage === "chat" ? (chatMinimized ? " chat-dock-minimized" : " chat-dock-open") : ""}`}>
       <div className="paper-grain" />
 
       <AnimatePresence>
         {archiveEntry ? (
-          <OverlayLayer
-            className="diary-overlay"
-            onClose={() => {
-              setArchiveEntry(null);
-              setArchiveShareState("idle");
-              setArchiveShareError("");
-            }}
-          >
+          <OverlayLayer className="diary-overlay" label="Diary entry" onClose={closeArchiveReader}>
             <ArchiveDiaryOverlay
+              key={archiveEntry.id}
               entry={archiveEntry}
-              shareState={archiveShareState}
-              shareError={archiveShareError}
-              onClose={() => {
-                setArchiveEntry(null);
-                setArchiveShareState("idle");
-                setArchiveShareError("");
-              }}
-              onShare={() => void shareArchiveEntry(archiveEntry)}
+              detail={archiveDetail}
+              onClose={closeArchiveReader}
             />
           </OverlayLayer>
         ) : null}
@@ -1949,14 +1836,18 @@ function JournalApp({ user }: { user: User }) {
 
       <AnimatePresence>
         {matchesOpen ? (
-          <OverlayLayer className="notification-overlay" onClose={() => setMatchesOpen(false)}>
+          <OverlayLayer className={archiveEntry ? "notification-overlay archive-suspended" : "notification-overlay"} label="Matches inbox" onClose={closeMatchesDrawer}>
             <DreamMatchesDrawer
-              items={inboxItems}
-              matchState={dreamMatchState}
-              onClose={() => setMatchesOpen(false)}
+              items={notifications}
+              loading={!inboxLoaded}
+              error={inboxError}
+              activityLoadingId={activityLoadingId}
+              activityError={activityError}
+              onRetry={() => void loadNotifications()}
+              onClose={closeMatchesDrawer}
               onOpenDreamMatch={openDreamMatchFlow}
               onOpenMessage={openMessageNotification}
-              onSkipDreamMatch={skipDreamMatch}
+              onOpenActivity={openActivityEntry}
               onReadNotification={markNotificationRead}
             />
           </OverlayLayer>
@@ -1967,9 +1858,9 @@ function JournalApp({ user }: { user: User }) {
         {socialStage === "consent" ? (
           <MatchConsentOverlay
             loading={dreamMatchState === "loading"}
-            onClose={() => setSocialStage("none")}
+            onClose={() => closeChatFlow()}
             onAccept={openShareChoice}
-            onDecline={() => setSocialStage("none")}
+            onDecline={() => closeChatFlow()}
           />
         ) : null}
         {socialStage === "share" ? (
@@ -1978,14 +1869,18 @@ function JournalApp({ user }: { user: User }) {
             anonymous={shareAnonymously}
             state={circleState}
             error={circleError}
-            onBack={() => setSocialStage("consent")}
-            onClose={() => setSocialStage("none")}
+            onBack={() => closeChatFlow("consent")}
+            onClose={() => closeChatFlow()}
             onAnonymousChange={setShareAnonymously}
             onShare={() => openDreamCircle()}
           />
         ) : null}
         {socialStage === "chat" ? (
           <DreamCircleChat
+            circleId={activeCircleId}
+            currentUserId={user.id}
+            minimized={chatMinimized}
+            sending={chatSending}
             yourDream={selectedShareDream}
             theirDream={matchedOtherDream}
             currentUserAnonymous={activeDreamMatch?.currentUserAnonymous ?? shareAnonymously}
@@ -1999,131 +1894,169 @@ function JournalApp({ user }: { user: User }) {
             otherUserAvatar={activeDreamMatch?.otherProfile.avatarUrl || ""}
             state={circleState}
             error={circleError}
-            onBack={() => setSocialStage("none")}
+            onBack={() => closeChatFlow()}
+            onMinimizedChange={setChatMinimized}
             onDraftChange={setChatDraft}
             onSend={sendChatMessage}
           />
         ) : null}
       </AnimatePresence>
 
+      {deleteTarget ? (
+        <DeleteEntryDialog
+          entry={deleteTarget}
+          deleting={deletingId === deleteTarget.id}
+          error={deleteError}
+          onCancel={() => setDeleteTarget(null)}
+          onConfirm={() => void deleteEntry(deleteTarget)}
+        />
+      ) : null}
+
       <AnimatePresence>
         {timelineOpen ? (
-          <OverlayLayer className="command-overlay" onClose={() => setTimelineOpen(false)}>
+          <OverlayLayer className={archiveEntry ? "command-overlay archive-suspended" : "command-overlay"} label="Dream archive" onClose={() => setTimelineOpen(false)}>
             <motion.aside
               className="timeline"
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
             >
-              <div className="timeline-head">
-                <div>
-                  <h2 className="timeline-title">Command Center</h2>
-                  <span>Dream archive</span>
+              <div className="timeline-head overlay-panel-head">
+                <h2 className="timeline-title" ref={archiveHeadingRef} tabIndex={-1}>Dream archive</h2>
+                <div className="archive-head-actions">
+                  <button className="archive-today" type="button" onClick={() => {
+                    closeFloatingPanels();
+                    void switchEditorAfterSave((canReplaceEditor) => loadEntryForDate(today, canReplaceEditor));
+                  }}>
+                    <Home size={14} /> Today
+                  </button>
+                  <button className="icon-button" type="button" onClick={() => setTimelineOpen(false)} aria-label="Close archive" data-overlay-focus>
+                    <CloseIcon />
+                  </button>
                 </div>
-                <span>{theme}</span>
               </div>
               <div className="menu-actions command-tabs">
                 <button
                   className={commandView === "archive" ? "active" : ""}
                   type="button"
-                  onClick={() => {
-                    setCommandView("archive");
-                    setTimelineOpen(false);
-                    setMatchesOpen(false);
-                    void loadEntryForDate(today);
-                  }}
+                  aria-pressed={commandView === "archive"}
+                  onClick={() => setCommandView("archive")}
                 >
-                  <Home />
-                  <span>Today</span>
+                  <BookOpen />
+                  <span>Archive</span>
                 </button>
-                <button className={commandView === "insights" ? "active" : ""} type="button" onClick={() => void runRangeInsights()}>
+                <button className={commandView === "insights" ? "active" : ""} type="button" aria-pressed={commandView === "insights"} onClick={() => setCommandView("insights")}>
                   <Sparkles />
                   <span>AI Insights</span>
                 </button>
-                <button className={commandView === "analytics" ? "active" : ""} type="button" onClick={() => setCommandView("analytics")}>
+                <button className={commandView === "analytics" ? "active" : ""} type="button" aria-pressed={commandView === "analytics"} onClick={() => setCommandView("analytics")}>
                   <BarChart3 />
                   <span>Analytics</span>
                 </button>
               </div>
-              <EntryFilterTabs value={entryFilter} onChange={setEntryFilter} />
+              {commandView !== "archive" ? <EntryFilterTabs value={entryFilter} onChange={setEntryFilter} /> : null}
               {commandView === "archive" ? (
                 <>
+                  <div className="entry-filter archive-filter" role="group" aria-label="Archive date range">
+                    {(["all", "daily", "weekly", "monthly"] as const).map((filter) => (
+                      <button
+                        key={filter}
+                        className={archiveFilter === filter ? "active" : ""}
+                        type="button"
+                        aria-pressed={archiveFilter === filter}
+                        onClick={() => {
+                          setQuery("");
+                          setArchiveFilter(filter);
+                          if (filter !== "all") setEntryFilter(filter);
+                        }}
+                      >
+                        {filter === "all" ? "All entries" : filter}
+                      </button>
+                    ))}
+                  </div>
                   <div className="search-box">
-                    <Search size={16} />
-                    <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search memories" />
-                    <button type="button" onClick={createNewEntry} aria-label="New entry">
+                    <Search size={16} aria-hidden="true" />
+                    <input
+                      type="search"
+                      value={query}
+                      maxLength={160}
+                      onChange={(event) => {
+                        setQuery(event.target.value);
+                        if (event.target.value.trim()) setArchiveFilter("all");
+                      }}
+                      placeholder="Search all entries"
+                      aria-label="Search all entries"
+                    />
+                    {query ? (
+                      <button className="archive-search-clear" type="button" onClick={() => setQuery("")} aria-label="Clear search" title="Clear search">
+                        <CloseIcon />
+                      </button>
+                    ) : null}
+                    <button type="button" onClick={openFreshTodayEntry} aria-label="New entry">
                       <Plus />
                     </button>
                   </div>
-                  <div className="timeline-list">
-                    {filteredEntries.map((item) => (
-                      <div className={deleteActionId === item.id ? "timeline-entry reveal-delete" : "timeline-entry"} key={item.id}>
-                        <button
-                          className={item.id === selectedEntryId ? "timeline-item active" : "timeline-item"}
-                          type="button"
-                          onPointerDown={(event) => beginTimelineGesture(item.id, event)}
-                          onPointerMove={(event) => moveTimelineGesture(item.id, event)}
-                          onPointerUp={endTimelineGesture}
-                          onPointerCancel={endTimelineGesture}
-                          onContextMenu={(event) => {
-                            event.preventDefault();
-                            revealDeleteAction(item.id);
-                          }}
-                          onClick={() => {
-                            if (suppressTimelineOpenRef.current === item.id) {
-                              suppressTimelineOpenRef.current = "";
-                              return;
-                            }
-                            if (deleteActionId === item.id) {
-                              setDeleteActionId(null);
-                              return;
-                            }
-                            if (item.entry_date === today) {
-                              applyEntry(item);
-                            } else {
-                              setArchiveEntry(item);
-                              setArchiveShareState("idle");
-                              setArchiveShareError("");
-                            }
-                            setTimelineOpen(false);
-                          }}
-                        >
-                          {item.image_url ? <img src={item.image_url} alt="" /> : <Cloud className="timeline-cloud" size={18} />}
-                          <span>{entryTitle(item)}</span>
-                          <time>{entryLabel(item, filteredEntries)}</time>
-                          <small>{item.summary || item.content || "A quiet page"}</small>
-                        </button>
-                        <button
-                          className="timeline-delete"
-                          type="button"
-                          disabled={deletingId === item.id}
-                          onClick={() => void deleteEntry(item)}
-                          aria-label="Delete entry"
-                          title="Delete entry"
-                        >
-                          <Trash2 size={16} />
-                        </button>
-                      </div>
+                  <div className="archive-groups">
+                    {archiveGroups.map(([date, items]) => (
+                      <section key={date}>
+                        <h3 className="archive-date"><time dateTime={date}>{date === today ? "Today" : longDate(date)}</time></h3>
+                        <div className="timeline-list">
+                          {items.map((item) => (
+                            <ArchiveEntryRow
+                              key={item.id}
+                              entry={item}
+                              active={item.id === selectedEntryId}
+                              onOpen={(opener) => openArchiveEntry(item, opener)}
+                              onDelete={() => {
+                                setDeleteError("");
+                                setDeleteTarget(item);
+                              }}
+                            />
+                          ))}
+                        </div>
+                      </section>
                     ))}
                   </div>
-                  {filteredEntries.length === 0 ? (
-                    <p className="timeline-empty">
-                      No saved entries yet. Once today's page saves, it will appear here with older memories.
-                    </p>
+                  {archive.loading && archive.rows.length === 0 ? <p className="timeline-empty" role="status">Loading entries...</p> : null}
+                  {archive.error ? (
+                    <div className="archive-list-footer">
+                      <p className="timeline-empty" role="status">Could not load entries.</p>
+                      <button type="button" onClick={archive.retry}>Retry</button>
+                    </div>
+                  ) : null}
+                  {!archive.loading && !archive.error && archive.rows.length === 0 ? (
+                    <p className="timeline-empty" role="status">{query.trim() ? "No matching entries." : archiveFilter === "all" ? "No saved entries yet." : "No entries in this range."}</p>
+                  ) : null}
+                  {!archive.error && archive.canLoadMore ? (
+                    <div className="archive-list-footer">
+                      <button type="button" onClick={archive.loadMore} disabled={archive.loading}>
+                        {archive.loading ? "Loading..." : "Load older entries"}
+                      </button>
+                    </div>
                   ) : null}
                 </>
               ) : null}
-              {commandView === "insights" ? (
+              {commandView !== "archive" && range.status !== "ready" ? (
+                <div className="command-panel range-status">
+                  {range.status === "loading" ? <p role="status">Loading selected dates...</p> : (
+                    <>
+                      <p role="alert">Could not load entries for these dates.</p>
+                      <button type="button" onClick={range.retry}>Try again</button>
+                    </>
+                  )}
+                </div>
+              ) : null}
+              {commandView === "insights" && range.status === "ready" ? (
                 <RangeInsightPanel
                   filter={entryFilter}
                   entryCount={rangeAnalytics.entries}
                   insight={rangeInsightFilter === entryFilter ? rangeInsight : emptyInsight}
-                  state={rangeInsightState}
-                  error={rangeInsightError}
+                  state={rangeInsightFilter === entryFilter ? rangeInsightState : "idle"}
+                  error={rangeInsightFilter === entryFilter ? rangeInsightError : ""}
                   onReflect={() => void runRangeInsights()}
                 />
               ) : null}
-              {commandView === "analytics" ? <RangeAnalyticsPanel analytics={rangeAnalytics} /> : null}
+              {commandView === "analytics" && range.status === "ready" ? <RangeAnalyticsPanel analytics={rangeAnalytics} /> : null}
             </motion.aside>
           </OverlayLayer>
         ) : null}
@@ -2131,12 +2064,13 @@ function JournalApp({ user }: { user: User }) {
 
       <AnimatePresence>
         {profileOpen ? (
-          <OverlayLayer className="profile-overlay" onClose={() => setProfileOpen(false)}>
+          <OverlayLayer className="profile-overlay" label="Profile settings" onClose={closeProfile}>
             <ProfilePanel
               user={user}
               profile={profile}
               form={profileForm}
               state={profileState}
+              saveSection={profileSaveSection}
               error={profileError}
               avatarState={avatarState}
               avatarError={avatarError}
@@ -2148,7 +2082,7 @@ function JournalApp({ user }: { user: User }) {
               onAvatarUpload={(file) => void uploadProfileAvatar(file)}
               onPasswordChange={setPasswordForm}
               onPasswordSave={() => void updateAccountPassword()}
-              onClose={() => setProfileOpen(false)}
+              onClose={closeProfile}
               onSignOut={() => supabase.auth.signOut()}
             />
           </OverlayLayer>
@@ -2180,7 +2114,7 @@ function JournalApp({ user }: { user: User }) {
           <textarea
             ref={editorRef}
             value={content}
-            onChange={(event) => setContent(event.target.value)}
+            onChange={(event) => updateEditorContent(event.target.value)}
             placeholder="How are you feeling today?"
             className="journal-editor"
             aria-label="Journal entry"
@@ -2204,8 +2138,8 @@ function JournalApp({ user }: { user: User }) {
               {!speech.supported ? <span className="voice-note">Dictation unavailable</span> : null}
             </div>
             <div className="save-cluster">
-              <button className="save-now-button" type="button" onClick={() => persist(content)} disabled={saveState === "saving"}>
-                Save now
+              <button className="save-now-button" type="button" onClick={() => void persist()} disabled={saveState === "saving"}>
+                {saveState === "error" ? "Retry save" : "Save now"}
               </button>
               <SaveStatus state={saveState} />
             </div>
@@ -2238,14 +2172,12 @@ function JournalApp({ user }: { user: User }) {
         </section>
       </div>
       <BottomNav
-        onHome={() => {
-          closeFloatingPanels();
-          void openFreshTodayEntry();
-        }}
+        onHome={openFreshTodayEntry}
         onJournal={() => {
+          setCommandView("archive");
           setTimelineOpen(true);
-          setProfileOpen(false);
-          setMatchesOpen(false);
+          closeProfile();
+          closeMatchesDrawer();
         }}
         onMatches={() => {
           openMatchesDrawer();
@@ -2253,28 +2185,110 @@ function JournalApp({ user }: { user: User }) {
         onProfile={() => {
           setProfileOpen(true);
           setTimelineOpen(false);
-          setMatchesOpen(false);
+          closeMatchesDrawer();
         }}
         profileAvatarUrl={profileAvatar(user, profile)}
-        unreadMatchCount={unreadMatchCount}
+        unreadInboxCount={unreadInboxCount}
       />
-      <button className="new-entry-fab" type="button" onClick={createNewEntry} aria-label="New entry" title="New entry">
+      <button className="new-entry-fab" type="button" onClick={openFreshTodayEntry} aria-label="New entry" title="New entry">
         <Plus />
       </button>
     </main>
   );
 }
 
+function ArchiveEntryRow({ entry, active, onOpen, onDelete }: {
+  entry: JournalEntry;
+  active: boolean;
+  onOpen: (opener: HTMLButtonElement) => void;
+  onDelete: () => void;
+}) {
+  const title = entryTitle(entry);
+  const createdTime = new Date(entry.created_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+
+  return (
+    <div className={active ? "timeline-entry active" : "timeline-entry"}>
+      <button className="timeline-item" type="button" onClick={(event) => onOpen(event.currentTarget)}>
+        {entry.image_url ? <img src={entry.image_url} alt="" loading="lazy" /> : <Cloud className="timeline-cloud" size={18} />}
+        <span>{title}</span>
+        <time dateTime={entry.created_at}>{createdTime}</time>
+        <small>{entry.summary || entry.content || "A quiet page"}</small>
+      </button>
+      <button className="timeline-delete" type="button" onClick={onDelete} aria-label={`Delete ${title}`} title="Delete entry">
+        <Trash2 size={16} aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
+function DeleteEntryDialog({
+  entry,
+  deleting,
+  error,
+  onCancel,
+  onConfirm,
+}: {
+  entry: JournalEntry;
+  deleting: boolean;
+  error: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    dialog.showModal();
+    cancelRef.current?.focus();
+    return () => dialog.close();
+  }, []);
+
+  function dismiss() {
+    if (deleting) return;
+    dialogRef.current?.close();
+    onCancel();
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="delete-entry-dialog"
+      aria-labelledby="delete-entry-title"
+      aria-describedby="delete-entry-description"
+      onCancel={(event) => {
+        event.preventDefault();
+        dismiss();
+      }}
+    >
+      <h2 id="delete-entry-title">Delete this entry?</h2>
+      <div className="delete-entry-preview">
+        <strong>{entryTitle(entry)}</strong>
+        <time dateTime={entry.entry_date}>{longDate(entry.entry_date)}</time>
+      </div>
+      <p id="delete-entry-description">This permanently removes the entry from your journal.</p>
+      {error ? <p className="delete-entry-error" role="alert">{error}</p> : null}
+      <div className="delete-entry-actions">
+        <button ref={cancelRef} type="button" onClick={dismiss} disabled={deleting}>Cancel</button>
+        <button className="delete-entry-confirm" type="button" onClick={onConfirm} disabled={deleting}>
+          {deleting ? "Deleting..." : "Delete entry"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 function SaveStatus({ state }: { state: SaveState }) {
   if (state === "saving") return <span className="save-status">Saving...</span>;
   if (state === "saved") return <span className="save-status">Saved <Check size={14} /></span>;
-  if (state === "error") return <span className="save-status error">Offline</span>;
+  if (state === "error") return <span className="save-status error">Save failed</span>;
   return <span className="save-status">Ready</span>;
 }
 
 function IssueNotice({ issue }: { issue: AppIssue }) {
   return (
-    <section className="issue-notice">
+    <section className="issue-notice" role="alert">
       <strong>{issue.title}</strong>
       <p>{issue.detail}</p>
     </section>
@@ -2311,7 +2325,7 @@ function LegalDocumentOverlay({ documentKey, onClose }: { documentKey: LegalDocK
   const document = legalDocuments[documentKey];
 
   return (
-    <OverlayLayer className="legal-overlay" onClose={onClose}>
+    <OverlayLayer className="legal-overlay" label={document.title} onClose={onClose}>
       <motion.article
         className="legal-panel"
         initial={{ opacity: 0, y: 18, scale: 0.98 }}
@@ -2320,13 +2334,13 @@ function LegalDocumentOverlay({ documentKey, onClose }: { documentKey: LegalDocK
         transition={{ duration: 0.2 }}
         aria-label={document.title}
       >
-        <div className="legal-panel-head">
+        <div className="legal-panel-head overlay-panel-head">
           <div>
             <span>MangDiary</span>
             <h2>{document.title}</h2>
             <small>Effective {document.updated}</small>
           </div>
-          <button className="icon-button" type="button" onClick={onClose} aria-label="Close legal document">
+          <button className="icon-button" type="button" onClick={onClose} aria-label="Close legal document" data-overlay-focus>
             <CloseIcon />
           </button>
         </div>
@@ -2349,41 +2363,75 @@ function LegalDocumentOverlay({ documentKey, onClose }: { documentKey: LegalDocK
 function OverlayLayer({
   children,
   className,
+  label,
   onClose,
 }: {
   children: ReactNode;
   className: string;
+  label: string;
   onClose: () => void;
 }) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const pressedBackdrop = useRef(false);
+  const isPresent = useIsPresent();
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || !isPresent) return;
+    dialog.showModal();
+    dialog.querySelector<HTMLElement>("[data-overlay-focus]")?.focus({ preventScroll: true });
+    return () => dialog.close();
+  }, [isPresent]);
+
   return (
-    <motion.div
+    <dialog
+      ref={dialogRef}
       className={`overlay-layer ${className}`}
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.16 }}
+      aria-label={label}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onPointerDown={(event) => {
+        pressedBackdrop.current = event.target === event.currentTarget;
+      }}
+      onClick={(event) => {
+        const dismiss = pressedBackdrop.current && event.target === event.currentTarget;
+        pressedBackdrop.current = false;
+        if (dismiss) onClose();
+      }}
     >
-      <button className="overlay-backdrop" type="button" onClick={onClose} aria-label="Close overlay" />
-      <div className="overlay-content" onClick={(event) => event.stopPropagation()}>
-        {children}
-      </div>
-    </motion.div>
+      {children}
+    </dialog>
   );
 }
 
 function ArchiveDiaryOverlay({
   entry,
-  shareState,
-  shareError,
+  detail,
   onClose,
-  onShare,
 }: {
   entry: JournalEntry;
-  shareState: ArchiveShareState;
-  shareError: string;
+  detail: ArchiveDetail | null;
   onClose: () => void;
-  onShare: () => void;
 }) {
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [readerScroll, setReaderScroll] = useState(0);
+  const pageRef = useRef<HTMLDivElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const shareRef = useRef<HTMLButtonElement>(null);
+  const shouldRestoreFocus = useRef(false);
+  const title = entryTitle(entry);
+
+  useLayoutEffect(() => {
+    if (previewOpen) headingRef.current?.focus({ preventScroll: true });
+    else if (shouldRestoreFocus.current) {
+      shouldRestoreFocus.current = false;
+      if (pageRef.current) pageRef.current.scrollTop = readerScroll;
+      shareRef.current?.focus({ preventScroll: true });
+    }
+  }, [previewOpen, readerScroll]);
+
   return (
     <motion.article
       className="archive-reader"
@@ -2393,64 +2441,84 @@ function ArchiveDiaryOverlay({
       transition={{ duration: 0.2 }}
       aria-label={`Diary entry from ${longDate(entry.entry_date)}`}
     >
-      <div className="archive-reader-head">
+      <div className={`archive-reader-head${previewOpen ? " archive-export-head" : ""}`}>
+        {previewOpen ? (
+          <button className="icon-button archive-preview-back" type="button" onClick={() => setPreviewOpen(false)} aria-label="Back to diary entry">
+            <ArrowLeft size={18} />
+          </button>
+        ) : null}
         <div>
-          <span>Diary archive</span>
-          <h2>{entryTitle(entry)}</h2>
-          <small>{longDate(entry.entry_date)}</small>
+          {previewOpen ? null : <span>Diary archive</span>}
+          <h2 ref={headingRef} tabIndex={-1}>{previewOpen ? "Image preview" : title}</h2>
+          {previewOpen ? null : <small>{longDate(entry.entry_date)}</small>}
         </div>
-        <button className="icon-button archive-close" type="button" onClick={onClose} aria-label="Close diary entry">
+        <button className="icon-button archive-close" type="button" onClick={onClose} aria-label="Close diary entry" data-overlay-focus>
           <CloseIcon />
         </button>
       </div>
 
-      <div className="archive-reader-page">
-        <div className="archive-page-meta">
-          <span>Page saved</span>
-          <strong>{editedDateTime(entry.updated_at || entry.created_at, false)}</strong>
-        </div>
-        <div className="archive-page-paper">
-          <p>{entry.content.trim() || "This page was saved without text."}</p>
-        </div>
-        {entry.summary || entry.mood || (entry.themes || []).length ? (
-          <div className="archive-page-notes">
-            {entry.summary ? (
-              <section>
-                <span>Summary</span>
-                <p>{entry.summary}</p>
+      {previewOpen ? <DiaryExportPreview entry={entry} title={title} /> : (
+        <>
+          <div ref={pageRef} className="archive-reader-page" tabIndex={0} role="region" aria-label="Diary page">
+            {detail === "reflection" && entry.reflection ? (
+              <section className="archive-activity-detail">
+                <h3>Reflection</h3>
+                <p>{entry.reflection}</p>
               </section>
             ) : null}
-            {entry.mood ? (
-              <section>
-                <span>Mood</span>
-                <p>{entry.mood}</p>
+            {detail === "image" && entry.image_url ? (
+              <section className="archive-activity-detail">
+                <h3>Memory image</h3>
+                <img src={entry.image_url} alt="Generated memory visualization" />
               </section>
             ) : null}
-            {(entry.themes || []).length ? (
-              <section>
-                <span>Themes</span>
-                <div className="archive-theme-list">
-                  {entry.themes.map((theme) => (
-                    <em key={theme}>{theme}</em>
-                  ))}
-                </div>
-              </section>
+            <div className="archive-page-meta">
+              <span>Page saved</span>
+              <strong>{editedDateTime(entry.updated_at || entry.created_at, false)}</strong>
+            </div>
+            <div className="archive-page-paper">
+              <p>{entry.content.trim() || "This page was saved without text."}</p>
+            </div>
+            {entry.summary || entry.mood || (entry.themes || []).length ? (
+              <div className="archive-page-notes">
+                {entry.summary ? (
+                  <section>
+                    <span>Summary</span>
+                    <p>{entry.summary}</p>
+                  </section>
+                ) : null}
+                {entry.mood ? (
+                  <section>
+                    <span>Mood</span>
+                    <p>{entry.mood}</p>
+                  </section>
+                ) : null}
+                {(entry.themes || []).length ? (
+                  <section>
+                    <span>Themes</span>
+                    <div className="archive-theme-list">
+                      {entry.themes.map((theme) => (
+                        <em key={theme}>{theme}</em>
+                      ))}
+                    </div>
+                  </section>
+                ) : null}
+              </div>
             ) : null}
           </div>
-        ) : null}
-      </div>
 
-      <div className="archive-reader-actions">
-        <div>
-          <strong>Share on socials</strong>
-          <small>Exports this page as a diary-note image.</small>
-        </div>
-        <button className="archive-share-button" type="button" onClick={onShare} disabled={shareState === "sharing"}>
-          <Share2 size={16} />
-          {shareState === "sharing" ? "Preparing image..." : "Share as image"}
-        </button>
-      </div>
-      {shareError ? <p className="archive-share-error">{shareError}</p> : null}
+          <div className="archive-reader-actions">
+            <button ref={shareRef} className="archive-share-button" type="button" onClick={() => {
+              setReaderScroll(pageRef.current?.scrollTop ?? 0);
+              shouldRestoreFocus.current = true;
+              setPreviewOpen(true);
+            }}>
+              <Share2 size={16} />
+              Share as image
+            </button>
+          </div>
+        </>
+      )}
     </motion.article>
   );
 }
@@ -2461,14 +2529,14 @@ function BottomNav({
   onMatches,
   onProfile,
   profileAvatarUrl,
-  unreadMatchCount,
+  unreadInboxCount,
 }: {
   onHome: () => void;
   onJournal: () => void;
   onMatches: () => void;
   onProfile: () => void;
   profileAvatarUrl: string;
-  unreadMatchCount: number;
+  unreadInboxCount: number;
 }) {
   return (
     <nav className="bottom-nav" aria-label="Primary navigation">
@@ -2478,9 +2546,9 @@ function BottomNav({
       <button type="button" onClick={onJournal} aria-label="Journal" title="Journal">
         <PenLine />
       </button>
-      <button type="button" onClick={onMatches} aria-label="Matches" title="Matches">
+      <button type="button" onClick={onMatches} aria-label={unreadInboxCount ? `Matches, ${unreadInboxCount} unread` : "Matches"} title="Matches">
         <Heart />
-        {unreadMatchCount > 0 ? <span className="nav-badge">{unreadMatchCount > 9 ? "9+" : unreadMatchCount}</span> : null}
+        {unreadInboxCount > 0 ? <span className="nav-badge" aria-hidden="true">{unreadInboxCount > 9 ? "9+" : unreadInboxCount}</span> : null}
       </button>
       <button type="button" onClick={onProfile} aria-label="Profile" title="Profile">
         {profileAvatarUrl ? <img className="bottom-nav-avatar" src={profileAvatarUrl} alt="" /> : <UserRound />}
@@ -2489,51 +2557,50 @@ function BottomNav({
   );
 }
 
+const inboxTabs = [
+  { id: "matches", label: "Matches", icon: Sparkles, empty: "If a dream matches overnight, it will show here." },
+  { id: "whispers", label: "Whispers", icon: MessageCircle, empty: "Dream Circle conversations will show here." },
+  { id: "activity", label: "Activity", icon: Bell, empty: "No activity yet." },
+] as const;
+
 function DreamMatchesDrawer({
   items,
-  matchState,
+  loading,
+  error,
+  activityLoadingId,
+  activityError,
+  onRetry,
   onClose,
   onOpenDreamMatch,
   onOpenMessage,
-  onSkipDreamMatch,
+  onOpenActivity,
   onReadNotification,
 }: {
   items: AppNotification[];
-  matchState: "idle" | "loading" | "ready" | "empty" | "error";
+  loading: boolean;
+  error: string;
+  activityLoadingId: string | null;
+  activityError: string;
+  onRetry: () => void;
   onClose: () => void;
-  onOpenDreamMatch: (id: string) => void;
-  onOpenMessage: (id: string) => void;
-  onSkipDreamMatch: (id: string) => void;
-  onReadNotification: (id: string) => void;
+  onOpenDreamMatch: (item: AppNotification) => void;
+  onOpenMessage: (item: AppNotification) => void;
+  onOpenActivity: (item: AppNotification, opener: HTMLButtonElement) => void;
+  onReadNotification: (item: AppNotification) => void;
 }) {
-  const matchItems = items.filter((item) => item.type === "dream_match");
-  const whisperItems = items.filter((item) => item.type === "message");
-  const [activeFilter, setActiveFilter] = useState<"matches" | "whispers">("matches");
+  const inbox = useMemo(() => splitInbox(items), [items]);
+  const [selectedFilter, setSelectedFilter] = useState<InboxFilter | null>(null);
   const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
-  const selectedFilterRef = useRef(false);
-  const filteredItems = activeFilter === "matches" ? matchItems : whisperItems;
+  const tabRefs = useRef<Partial<Record<InboxFilter, HTMLButtonElement | null>>>({});
+  const initialFilter = inboxTabs.find(({ id }) => inbox[id].some((item) => item.unreadCount > 0))?.id
+    ?? inboxTabs.find(({ id }) => inbox[id].length > 0)?.id
+    ?? "matches";
+  const activeFilter = selectedFilter ?? initialFilter;
+  const filteredItems = inbox[activeFilter];
 
   useEffect(() => {
-    if (selectedFilterRef.current) return;
-    if (matchItems.length === 0 && whisperItems.length > 0) setActiveFilter("whispers");
-  }, [matchItems.length, whisperItems.length]);
-
-  const selectFilter = (filter: "matches" | "whispers") => {
-    selectedFilterRef.current = true;
-    setActiveFilter(filter);
-  };
-
-  const openItem = (item: AppNotification) => {
-    if (item.type === "dream_match") {
-      onOpenDreamMatch(item.id);
-      return;
-    }
-    if (item.type === "message") {
-      onOpenMessage(item.id);
-      return;
-    }
-    onReadNotification(item.id);
-  };
+    if (!loading && !error) setSelectedFilter((current) => current ?? initialFilter);
+  }, [error, initialFilter, loading]);
 
   const toggleItem = (id: string) => {
     setExpandedItemId((current) => (current === id ? null : id));
@@ -2541,9 +2608,10 @@ function DreamMatchesDrawer({
 
   const renderNotificationItem = (item: AppNotification) => {
     const expanded = expandedItemId === item.id;
+    const unread = item.unreadCount > 0;
     if (item.type === "dream_match") {
       return (
-        <article className={item.isRead ? "notification-item match-card" : "notification-item match-card unread"} key={item.id}>
+        <article className={unread ? "notification-item match-card unread" : "notification-item match-card"} key={item.id}>
           <button className="notification-item-header" type="button" aria-expanded={expanded} onClick={() => toggleItem(item.id)}>
             <div className="match-card-top">
               <div className="match-avatar-pair" aria-hidden="true">
@@ -2566,9 +2634,7 @@ function DreamMatchesDrawer({
 
           {expanded ? (
             <div className="notification-item-details">
-              <button className="match-card-body" type="button" onClick={() => openItem(item)}>
-                <span>{item.body}</span>
-              </button>
+              <p className="match-card-body">{item.body}</p>
 
               <div className="match-preview-grid">
                 <div>
@@ -2582,8 +2648,8 @@ function DreamMatchesDrawer({
               </div>
 
               <div className="notification-actions">
-                <button type="button" onClick={() => onSkipDreamMatch(item.id)}>Skip</button>
-                <button type="button" onClick={() => onOpenDreamMatch(item.id)}>Explore connection</button>
+                <button type="button" onClick={() => { onReadNotification(item); setExpandedItemId(null); }}>Skip</button>
+                <button type="button" onClick={() => onOpenDreamMatch(item)}>Explore connection</button>
               </div>
             </div>
           ) : null}
@@ -2591,18 +2657,36 @@ function DreamMatchesDrawer({
       );
     }
 
+    const whisper = item.type === "message";
+    const expandable = !whisper && !item.relatedEntryId;
     return (
-      <article className={item.isRead ? "notification-item whisper-card" : "notification-item whisper-card unread"} key={item.id}>
-        <button className="notification-item-header" type="button" onClick={() => openItem(item)}>
+      <article className={unread ? "notification-item unread" : "notification-item"} key={item.id}>
+        <button
+          className="notification-item-header inbox-row"
+          type="button"
+          aria-expanded={expandable ? expanded : undefined}
+          aria-busy={activityLoadingId === item.id}
+          disabled={activityLoadingId === item.id}
+          onClick={(event) => {
+            if (whisper) onOpenMessage(item);
+            else if (item.relatedEntryId) onOpenActivity(item, event.currentTarget);
+            else {
+              toggleItem(item.id);
+              onReadNotification(item);
+            }
+          }}
+        >
           <div className="whisper-card-top">
-            <div className="notification-icon">{notificationIcon(item.type)}</div>
+            <div className="notification-icon" aria-hidden="true">{notificationIcon(item.type)}</div>
             <div>
-              <span>{item.type === "message" ? "New whisper" : "Update"}</span>
               <strong>{item.title}</strong>
+              {item.body ? <span className={expanded ? "inbox-row-preview is-expanded" : "inbox-row-preview"}>{item.body}</span> : null}
             </div>
+            {whisper && unread ? <span className="inbox-message-count" aria-label={`${item.unreadCount} unread messages`}>{item.unreadCount > 99 ? "99+" : item.unreadCount}</span> : null}
           </div>
           <div className="notification-item-header-meta">
-            <small>{item.time}</small>
+            <small>{activityLoadingId === item.id ? "Opening entry..." : item.time}</small>
+            {item.relatedEntryId ? <BookOpen size={15} aria-hidden="true" /> : null}
           </div>
         </button>
       </article>
@@ -2618,47 +2702,60 @@ function DreamMatchesDrawer({
       transition={{ duration: 0.22 }}
       aria-label="Dream matches"
     >
-      <div className="notification-head">
+      <div className="notification-head overlay-panel-head">
         <h2>Matches</h2>
-        <button className="icon-button" type="button" onClick={onClose} aria-label="Close matches">
+        <button className="icon-button" type="button" onClick={onClose} aria-label="Close matches" data-overlay-focus>
           <CloseIcon />
         </button>
       </div>
 
-      <div className="notification-filters" role="tablist" aria-label="Matches filters">
-        <button
-          className={activeFilter === "matches" ? "active" : ""}
-          type="button"
-          role="tab"
-          aria-selected={activeFilter === "matches"}
-          onClick={() => selectFilter("matches")}
-        >
-          <Sparkles />
-          <span>Matches</span>
-          <strong>{matchItems.length}</strong>
-        </button>
-        <button
-          className={activeFilter === "whispers" ? "active" : ""}
-          type="button"
-          role="tab"
-          aria-selected={activeFilter === "whispers"}
-          onClick={() => selectFilter("whispers")}
-        >
-          <MessageCircle />
-          <span>Whispers</span>
-          <strong>{whisperItems.length}</strong>
-        </button>
+      <div className="notification-filters" role="tablist" aria-label="Inbox filters">
+        {inboxTabs.map(({ id, label, icon: Icon }, index) => {
+          const count = inbox[id].filter((item) => item.unreadCount > 0).length;
+          return (
+            <button
+              key={id}
+              ref={(node) => { tabRefs.current[id] = node; }}
+              id={`inbox-tab-${id}`}
+              className={activeFilter === id ? "active" : ""}
+              type="button"
+              role="tab"
+              aria-controls="matches-inbox-panel"
+              aria-selected={activeFilter === id}
+              aria-label={`${label}, ${count} unread`}
+              tabIndex={activeFilter === id ? 0 : -1}
+              onClick={() => setSelectedFilter(id)}
+              onKeyDown={(event) => {
+                const nextIndex = event.key === "ArrowRight" ? (index + 1) % inboxTabs.length
+                  : event.key === "ArrowLeft" ? (index + inboxTabs.length - 1) % inboxTabs.length
+                  : event.key === "Home" ? 0 : event.key === "End" ? inboxTabs.length - 1 : -1;
+                if (nextIndex === -1) return;
+                event.preventDefault();
+                const next = inboxTabs[nextIndex].id;
+                setSelectedFilter(next);
+                tabRefs.current[next]?.focus();
+              }}
+            >
+              <Icon aria-hidden="true" />
+              <span>{label}</span>
+              <strong aria-hidden="true">{count > 99 ? "99+" : count}</strong>
+            </button>
+          );
+        })}
       </div>
 
-      {matchState === "loading" && activeFilter === "matches" ? <p className="notification-status">Opening dream match...</p> : null}
-      {filteredItems.length === 0 && !(matchState === "loading" && activeFilter === "matches") ? (
-        <p className="notification-status">
-          {activeFilter === "matches"
-            ? "If a dream matches overnight, it will show here."
-            : "When someone sends a message in Dream Circle, it will show here."}
-        </p>
-      ) : null}
-      <div className="notification-list">
+      <div className="notification-list" id="matches-inbox-panel" role="tabpanel" aria-labelledby={`inbox-tab-${activeFilter}`}>
+        {loading ? <p className="notification-status" role="status">Loading inbox...</p> : null}
+        {error ? (
+          <div className="notification-status error inbox-error" role="alert">
+            <span>{error}</span>
+            <button type="button" onClick={onRetry}>Retry</button>
+          </div>
+        ) : null}
+        {activeFilter === "activity" && activityError ? <p className="notification-status error" role="alert">{activityError}</p> : null}
+        {!loading && !error && filteredItems.length === 0 ? (
+          <p className="notification-status">{inboxTabs.find((tab) => tab.id === activeFilter)?.empty}</p>
+        ) : null}
         {filteredItems.map(renderNotificationItem)}
       </div>
     </motion.aside>
@@ -2677,21 +2774,17 @@ function MatchConsentOverlay({
   onDecline: () => void;
 }) {
   return (
-    <motion.section
-      className="social-overlay"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      aria-label="Dream match consent"
-    >
+    <OverlayLayer className="social-overlay" label="Dream match consent" onClose={onClose}>
       <div className="social-consent-card">
-        <button className="social-close" type="button" onClick={onClose} aria-label="Close dream match">
-          <CloseIcon />
-        </button>
-        <div className="constellation-mark" aria-hidden="true">
-          <Sparkles />
-          <Star />
-          <Sparkles />
+        <div className="social-consent-head overlay-panel-head">
+          <div className="constellation-mark" aria-hidden="true">
+            <Sparkles />
+            <Star />
+            <Sparkles />
+          </div>
+          <button className="icon-button" type="button" onClick={onClose} aria-label="Close dream match" data-overlay-focus>
+            <CloseIcon />
+          </button>
         </div>
         <h2>A dreamer found you.</h2>
         <p>Someone has been dreaming about similar things. Their identity and dreams remain hidden.</p>
@@ -2705,7 +2798,7 @@ function MatchConsentOverlay({
         </div>
         <small>Your identity stays hidden too. Nothing is shared unless both of you agree to each step.</small>
       </div>
-    </motion.section>
+    </OverlayLayer>
   );
 }
 
@@ -2731,20 +2824,14 @@ function ShareDreamOverlay({
   const opening = state === "opening";
 
   return (
-    <motion.section
-      className="social-overlay"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      aria-label="Choose dream to share"
-    >
+    <OverlayLayer className="social-overlay" label="Choose dream to share" onClose={onClose}>
       <div className="share-card">
-        <div className="share-head">
+        <div className="share-head overlay-panel-head">
           <button className="icon-button" type="button" onClick={onBack} aria-label="Back to match consent">
             <ArrowLeft />
           </button>
           <h2>Choose what to share</h2>
-          <button className="icon-button" type="button" onClick={onClose} aria-label="Close sharing">
+          <button className="icon-button" type="button" onClick={onClose} aria-label="Close sharing" data-overlay-focus>
             <CloseIcon />
           </button>
         </div>
@@ -2774,11 +2861,15 @@ function ShareDreamOverlay({
         </button>
         <small>You can revoke access later from your Dream Circle.</small>
       </div>
-    </motion.section>
+    </OverlayLayer>
   );
 }
 
 function DreamCircleChat({
+  circleId,
+  currentUserId,
+  minimized,
+  sending,
   yourDream,
   theirDream,
   currentUserAnonymous,
@@ -2793,9 +2884,14 @@ function DreamCircleChat({
   state,
   error,
   onBack,
+  onMinimizedChange,
   onDraftChange,
   onSend,
 }: {
+  circleId: string | null;
+  currentUserId: string;
+  minimized: boolean;
+  sending: boolean;
   yourDream?: ShareableDream;
   theirDream?: ShareableDream;
   currentUserAnonymous: boolean;
@@ -2810,51 +2906,131 @@ function DreamCircleChat({
   state: "idle" | "opening" | "ready" | "error";
   error: string;
   onBack: () => void;
+  onMinimizedChange: (minimized: boolean) => void;
   onDraftChange: (value: string) => void;
   onSend: () => void;
 }) {
   const [dreamsOpen, setDreamsOpen] = useState(false);
-  const showTypingSignal = draft.trim().length > 0;
+  const panelRef = useRef<HTMLElement>(null);
+  const minimizeRef = useRef<HTMLButtonElement>(null);
+  const restoreRef = useRef<HTMLButtonElement>(null);
+  const streamRef = useRef<HTMLDivElement>(null);
+  const followsTailRef = useRef(true);
+  const ready = Boolean(circleId && state === "ready");
+  const { otherTyping, noteTyping, stopTyping } = useCircleTyping(ready && !minimized ? circleId : null, currentUserId);
+  const otherName = otherUserAnonymous ? "Anonymous dreamer" : otherUserName;
+  const lastMessageId = messages[messages.length - 1]?.id;
+
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    const viewport = window.visualViewport;
+    if (!panel || !viewport) return;
+
+    function syncViewport() {
+      if (!panel || !viewport) return;
+      if (viewport.scale === 1) {
+        panel.style.setProperty("--chat-viewport-height", `${viewport.height}px`);
+        panel.style.setProperty("--chat-viewport-top", `${viewport.offsetTop}px`);
+      } else {
+        panel.style.removeProperty("--chat-viewport-height");
+        panel.style.removeProperty("--chat-viewport-top");
+      }
+    }
+    syncViewport();
+    viewport.addEventListener("resize", syncViewport);
+    viewport.addEventListener("scroll", syncViewport);
+    return () => {
+      viewport.removeEventListener("resize", syncViewport);
+      viewport.removeEventListener("scroll", syncViewport);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!minimized) return;
+    const desktop = window.matchMedia("(min-width: 761px)");
+    function restoreOnMobile() {
+      if (!desktop.matches) onMinimizedChange(false);
+    }
+    restoreOnMobile();
+    desktop.addEventListener("change", restoreOnMobile);
+    return () => desktop.removeEventListener("change", restoreOnMobile);
+  }, [minimized, onMinimizedChange]);
+
+  useLayoutEffect(() => {
+    const stream = streamRef.current;
+    if (stream && followsTailRef.current && !minimized) stream.scrollTop = stream.scrollHeight;
+  }, [lastMessageId, otherTyping, minimized, dreamsOpen]);
+
+  function toggleMinimized(next: boolean) {
+    if (next) stopTyping();
+    onMinimizedChange(next);
+    window.requestAnimationFrame(() => (next ? restoreRef.current : minimizeRef.current)?.focus());
+  }
+
+  function updateDraft(value: string) {
+    onDraftChange(value);
+    if (value.trim()) noteTyping();
+    else stopTyping();
+  }
+
+  function closeChat() {
+    stopTyping();
+    onBack();
+  }
 
   return (
     <motion.section
-      className="circle-chat-shell"
+      ref={panelRef}
+      className={minimized ? "circle-chat-shell chat-minimized" : "circle-chat-shell"}
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: 12 }}
       aria-label="Dream Circle chat"
     >
+      <div className="chat-launcher">
+        <button ref={restoreRef} className="chat-launcher-open" type="button" onClick={() => toggleMinimized(false)} aria-label="Restore Dream Circle chat" aria-expanded={!minimized}>
+          <MessageCircle size={18} />
+          <span>{ready ? otherName : "Dream Circle"}</span>
+          <ChevronDown size={16} aria-hidden="true" />
+        </button>
+        <button className="chat-launcher-close" type="button" onClick={closeChat} aria-label="Close Dream Circle chat" title="Close chat">
+          <CloseIcon size={17} />
+        </button>
+      </div>
       <header className="circle-chat-head">
-        <button type="button" onClick={onBack} aria-label="Back to diary">
+        <button type="button" onClick={closeChat} aria-label="Back to diary">
           <ArrowLeft />
         </button>
         <div>
           <h2>Dream Circle</h2>
-          <span>2 dreamers</span>
+          {ready ? <span>{otherName}</span> : null}
         </div>
-        <button type="button" aria-label="Circle menu">
-          <MoreVertical />
+        <button ref={minimizeRef} className="chat-minimize" type="button" onClick={() => toggleMinimized(true)} aria-label="Minimize chat" title="Minimize chat">
+          <Minus />
         </button>
       </header>
 
-      <section className="pinned-dreams" aria-label="Shared dreams">
-        <button className="pinned-toggle" type="button" aria-expanded={dreamsOpen} onClick={() => setDreamsOpen((open) => !open)}>
+      <section className="pinned-dreams" aria-label="Shared dreams" hidden={!ready}>
+        <button className="pinned-toggle" type="button" aria-expanded={dreamsOpen} aria-controls="pinned-dream-list" onClick={() => setDreamsOpen((open) => !open)}>
           <span>Shared dreams</span>
           <small>{dreamsOpen ? "Hide dreams" : "Show dreams"}</small>
           <ChevronDown />
         </button>
-        {dreamsOpen ? (
-          <div className="pinned-grid">
+        <div id="pinned-dream-list" className="pinned-grid" hidden={!dreamsOpen} tabIndex={0} role="region" aria-label="Shared dream entries">
+          {ready ? <>
             <PinnedDreamCard label={currentUserAnonymous ? "Anonymous" : "Your dream"} dream={yourDream} />
             <PinnedDreamCard label={otherUserAnonymous ? "Anonymous dreamer" : "Other dreamer"} dream={theirDream} />
-          </div>
-        ) : null}
+          </> : null}
+        </div>
       </section>
 
-      <div className="chat-stream">
+      <div className="chat-stream" ref={streamRef} role="log" aria-label="Messages" onScroll={(event) => {
+        const stream = event.currentTarget;
+        followsTailRef.current = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 64;
+      }}>
         <span className="chat-day">Messages</span>
         {state === "opening" ? <p className="chat-empty">Opening Dream Circle...</p> : null}
-        {state === "error" && error ? <p className="social-error">{error}</p> : null}
+        {error ? <p className="social-error" role="alert">{error}</p> : null}
         {messages.length === 0 && state !== "error" && state !== "opening" ? <p className="chat-empty">No messages yet.</p> : null}
         {messages.map((message) => {
           const sender = chatSenderFor(message.author, {
@@ -2876,18 +3052,13 @@ function DreamCircleChat({
                 <strong>{sender.name}</strong>
               </div>
               <p>{message.body}</p>
-              <small>{message.time}</small>
+              <small>{relativeTimeLabel(message.createdAt)}</small>
             </div>
           );
         })}
-        {showTypingSignal ? (
-          <div className="chat-row other typing-row" aria-label="Typing indicator">
-            <div className="chat-sender">
-              <span className="chat-avatar" aria-hidden="true">
-                ...
-              </span>
-              <strong>Dream signal</strong>
-            </div>
+        {otherTyping ? (
+          <div className="chat-row other typing-row" role="status">
+            <span className="chat-sender">{otherName} is typing</span>
             <p className="typing-bubble" aria-hidden="true">
               <span />
               <span />
@@ -2897,27 +3068,33 @@ function DreamCircleChat({
         ) : null}
       </div>
 
-      <footer className="chat-composer">
+      <form className="chat-composer" onSubmit={(event) => {
+        event.preventDefault();
+        if (!ready || sending || !draft.trim()) return;
+        stopTyping();
+        followsTailRef.current = true;
+        onSend();
+      }}>
         <div className="emoji-tray" aria-label="Dream emoji tray">
           {dreamChatEmojis.map((emoji) => (
-            <button key={emoji} type="button" onClick={() => onDraftChange(`${draft}${emoji}`)} aria-label={`Insert ${emoji}`}>
+            <button key={emoji} type="button" disabled={!ready} onClick={() => updateDraft(`${draft}${emoji}`)} aria-label={`Insert ${emoji}`}>
               {emoji}
             </button>
           ))}
         </div>
         <input
           value={draft}
-          onChange={(event) => onDraftChange(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") onSend();
-          }}
+          onChange={(event) => updateDraft(event.target.value)}
+          onBlur={stopTyping}
+          disabled={!ready}
+          enterKeyHint="send"
           placeholder="Type a message..."
           aria-label="Type a message"
         />
-        <button type="button" onClick={onSend} aria-label="Send message">
+        <button type="submit" disabled={!ready || sending || !draft.trim()} aria-label="Send message" title="Send message">
           <Send />
         </button>
-      </footer>
+      </form>
     </motion.section>
   );
 }
@@ -2934,7 +3111,7 @@ function PinnedDreamCard({ label, dream }: { label: string; dream?: ShareableDre
       </strong>
       <span>{dream?.date || "Today"}</span>
       <p>{expanded ? dreamText : dream?.excerpt || dreamText}</p>
-      <button type="button" onClick={() => setExpanded((open) => !open)}>
+      <button type="button" aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}>
         {expanded ? "Show less" : "Read full"}
       </button>
     </article>
@@ -2983,57 +3160,12 @@ function notificationFromDb(item: DbNotification): AppNotification {
     title: item.title,
     body: item.body || "",
     time: relativeTimeLabel(item.created_at),
-    isRead: item.is_read,
+    createdAt: item.created_at,
+    unreadCount: item.unread_count ?? (item.is_read ? 0 : 1),
+    unreadMatchIds: item.unread_match_ids ?? [],
     relatedMatchId: item.related_match_id,
     relatedEntryId: item.related_entry_id,
   };
-}
-
-function dedupeNotifications(items: AppNotification[]) {
-  const seen = new Set<string>();
-  return items.filter((item) => {
-    const key = item.type === "dream_match" && item.matchPairKey
-      ? `${item.type}:${item.matchPairKey}`
-      : item.relatedMatchId && (item.type === "dream_match" || item.type === "accepted_share" || item.type === "message")
-      ? `${item.type}:${item.relatedMatchId}`
-      : `${item.type}:${item.relatedEntryId || item.id}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-}
-
-function dreamerPairKey(leftUserId: string, rightUserId: string) {
-  return [leftUserId, rightUserId].sort().join(":");
-}
-
-function messageFromDb(item: DbCircleMessage, userId: string): ChatMessage {
-  return {
-    id: item.id,
-    author: item.sender_id === userId ? "you" : "other",
-    body: item.content,
-    time: relativeTimeLabel(item.created_at),
-  };
-}
-
-function mergeCircleMessages(currentMessages: ChatMessage[], nextMessages: ChatMessage[]) {
-  if (currentMessages.length > nextMessages.length) {
-    const nextIds = new Set(nextMessages.map((message) => message.id));
-    const hasLocalMessagesMissingFromSnapshot = currentMessages.some((message) => !nextIds.has(message.id));
-    if (hasLocalMessagesMissingFromSnapshot) return currentMessages;
-  }
-
-  if (
-    currentMessages.length === nextMessages.length &&
-    currentMessages.every((message, index) => {
-      const nextMessage = nextMessages[index];
-      return nextMessage && message.id === nextMessage.id && message.body === nextMessage.body && message.time === nextMessage.time;
-    })
-  ) {
-    return currentMessages;
-  }
-
-  return nextMessages;
 }
 
 function relativeTimeLabel(value: string) {
@@ -3055,7 +3187,7 @@ function notificationIcon(type: AppNotification["type"]) {
   if (type === "dream_match") return <Sparkles />;
   if (type === "reflection_ready") return <Star />;
   if (type === "memory_image") return <Image />;
-  if (type === "accepted_share") return <Heart />;
+  if (type === "accepted_share" || type === "like" || type === "entry_liked" || type === "dream_like") return <Heart />;
   if (type === "message") return <MessageCircle />;
   return <Info />;
 }
@@ -3091,11 +3223,19 @@ type PasswordForm = {
   confirmPassword: string;
 };
 
+type ProfileSaveSection = "profile" | "privacy";
+const profileSections = [
+  { id: "profile", label: "Profile" },
+  { id: "privacy", label: "Privacy" },
+  { id: "account", label: "Account" },
+] as const;
+
 function ProfilePanel({
   user,
   profile,
   form,
   state,
+  saveSection,
   error,
   avatarState,
   avatarError,
@@ -3113,7 +3253,8 @@ function ProfilePanel({
   user: User;
   profile: UserProfile | null;
   form: ProfileForm;
-  state: "idle" | "loading" | "saving" | "saved" | "error";
+  state: "idle" | "loading" | "saving" | "error";
+  saveSection: ProfileSaveSection | null;
   error: string;
   avatarState: "idle" | "uploading" | "error";
   avatarError: string;
@@ -3121,17 +3262,18 @@ function ProfilePanel({
   passwordState: "idle" | "saving" | "saved" | "error";
   passwordError: string;
   onChange: (form: ProfileForm) => void;
-  onSave: () => void;
+  onSave: (section: ProfileSaveSection) => void;
   onAvatarUpload: (file: File) => void;
   onPasswordChange: (form: PasswordForm) => void;
   onPasswordSave: () => void;
   onClose: () => void;
   onSignOut: () => void;
 }) {
+  const [section, setSection] = useState<(typeof profileSections)[number]["id"]>("profile");
   const avatarUrl = profileAvatar(user, profile);
   const initials = profileInitials(user, form);
-  const statusText =
-    state === "loading" ? "Loading profile..." : state === "saving" ? "Saving..." : state === "saved" ? "Saved" : "";
+  const settingsBusy = state === "loading" || state === "saving" || avatarState === "uploading";
+  const status = state === "loading" ? "Loading settings..." : state === "saving" ? "Saving..." : "";
 
   function update<K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) {
     onChange({ ...form, [key]: value });
@@ -3148,160 +3290,177 @@ function ProfilePanel({
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -10 }}
       transition={{ duration: 0.22 }}
-      aria-label="Profile editor"
     >
-      <div className="profile-head">
-        <div className="profile-avatar">
-          {avatarUrl ? <img src={avatarUrl} alt="" /> : <span>{initials}</span>}
-          <Camera aria-hidden="true" />
-        </div>
-        <div>
-          <h2>Your Profile</h2>
-          <p>{user.email || "Signed in with Google"}</p>
-          <label className="avatar-upload-button">
-            <input
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif"
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                event.target.value = "";
-                if (file) onAvatarUpload(file);
-              }}
-              disabled={avatarState === "uploading"}
-            />
-            {avatarState === "uploading" ? "Uploading photo..." : "Change photo"}
-          </label>
-        </div>
-        <button className="profile-close" type="button" onClick={onClose} aria-label="Close profile">
+      <div className="profile-head overlay-panel-head">
+        <h2>Profile settings</h2>
+        <button className="profile-close" type="button" onClick={onClose} aria-label="Close profile" data-overlay-focus>
           <CloseIcon size={17} />
         </button>
       </div>
-
-      <div className="profile-grid">
-        <label className="profile-field">
-          <span>Username</span>
-          <div className="profile-input with-icon">
-            <AtSign size={16} />
-            <input
-              value={form.username}
-              onChange={(event) => update("username", event.target.value)}
-              placeholder="moonwatcher"
-              autoComplete="username"
-            />
-          </div>
-          <small>Use 3-24 letters, numbers, or underscores.</small>
-        </label>
-
-        <label className="profile-field">
-          <span>Display name</span>
-          <input
-            value={form.display_name}
-            onChange={(event) => update("display_name", event.target.value)}
-            placeholder="How your name appears"
-            maxLength={60}
-          />
-        </label>
-
-        <label className="profile-field full">
-          <span>Bio</span>
-          <textarea
-            value={form.bio}
-            onChange={(event) => update("bio", event.target.value)}
-            placeholder="A short line about your inner world"
-            maxLength={180}
-          />
-        </label>
-
-        <label className="profile-field">
-          <span>Instagram</span>
-          <input
-            value={form.instagram_handle}
-            onChange={(event) => update("instagram_handle", event.target.value)}
-            placeholder="@handle"
-          />
-        </label>
-
-        <label className="profile-field">
-          <span>TikTok</span>
-          <input
-            value={form.tiktok_handle}
-            onChange={(event) => update("tiktok_handle", event.target.value)}
-            placeholder="@handle"
-          />
-        </label>
-
-        <label className="profile-field full">
-          <span>Website</span>
-          <div className="profile-input with-icon">
-            <LinkIcon size={16} />
-            <input value={form.website_url} onChange={(event) => update("website_url", event.target.value)} placeholder="https://..." />
-          </div>
-        </label>
+      <div className="profile-sections" role="group" aria-label="Settings sections">
+        {profileSections.map(({ id, label }) => (
+          <button key={id} type="button" aria-pressed={section === id} onClick={() => setSection(id)}>{label}</button>
+        ))}
       </div>
 
-      <label className="profile-toggle">
-        <span>
-          <strong>Dream matching</strong>
-          <small>Allow future connected features to match similar dream themes.</small>
-        </span>
-        <input
-          type="checkbox"
-          checked={form.matching_enabled}
-          onChange={(event) => update("matching_enabled", event.target.checked)}
-        />
-      </label>
-
-      {error ? <p className="profile-error">{error}</p> : null}
-      {avatarState === "error" ? <p className="profile-error">{avatarError}</p> : null}
-      {profile?.updated_at ? <small className="profile-updated">Last saved {editedDateTime(profile.updated_at, false)}</small> : null}
-
-      <section className="account-security">
-        <div>
-          <h3>Account Password</h3>
-          <p>Set a password for this email so you can sign in without Google next time.</p>
-        </div>
-        <div className="profile-grid">
-          <label className="profile-field">
-            <span>New password</span>
-            <input
-              value={passwordForm.password}
-              onChange={(event) => updatePassword("password", event.target.value)}
-              type="password"
-              placeholder="At least 8 characters"
-              autoComplete="new-password"
-            />
-          </label>
-          <label className="profile-field">
-            <span>Confirm password</span>
-            <input
-              value={passwordForm.confirmPassword}
-              onChange={(event) => updatePassword("confirmPassword", event.target.value)}
-              type="password"
-              placeholder="Repeat password"
-              autoComplete="new-password"
-            />
-          </label>
-        </div>
-        {passwordState === "error" ? <p className="profile-error">{passwordError}</p> : null}
-        {passwordState === "saved" ? <p className="profile-success">Password updated. You can sign in with this email and password.</p> : null}
-        <button className="password-save-button" type="button" onClick={onPasswordSave} disabled={passwordState === "saving"}>
-          {passwordState === "saving" ? "Updating..." : "Set Password"}
-        </button>
-      </section>
-
-      <div className="profile-actions">
-        <span>{statusText}</span>
-        <div className="profile-action-buttons">
-          <button className="profile-signout-button" type="button" onClick={onSignOut}>
+      {section === "account" ? (
+        <div className="profile-section">
+          <div className="account-email">
+            <strong>Signed in as</strong>
+            <p>{user.email || "Google account"}</p>
+          </div>
+          <form className="account-security" onSubmit={(event) => {
+            event.preventDefault();
+            onPasswordSave();
+          }}>
+            <div>
+              <h3>Account password</h3>
+              <p>Set a password to sign in with your email or username.</p>
+            </div>
+            <fieldset className="profile-grid" disabled={passwordState === "saving"}>
+              <label className="profile-field">
+                <span>New password</span>
+                <input
+                  value={passwordForm.password}
+                  onChange={(event) => updatePassword("password", event.target.value)}
+                  type="password"
+                  placeholder="At least 8 characters"
+                  autoComplete="new-password"
+                  minLength={8}
+                  required
+                />
+              </label>
+              <label className="profile-field">
+                <span>Confirm password</span>
+                <input
+                  value={passwordForm.confirmPassword}
+                  onChange={(event) => updatePassword("confirmPassword", event.target.value)}
+                  type="password"
+                  autoComplete="new-password"
+                  required
+                />
+              </label>
+            </fieldset>
+            {passwordState === "error" ? <p className="profile-error" role="alert">{passwordError}</p> : null}
+            {passwordState === "saved" ? <p className="profile-success" role="status">Password updated.</p> : null}
+            <button className="profile-save-button" type="submit" disabled={passwordState === "saving"}>
+              {passwordState === "saving" ? "Updating..." : "Set password"}
+            </button>
+          </form>
+          <button className="profile-signout-button" type="button" onClick={onSignOut} disabled={passwordState === "saving"}>
             <LogOut size={16} />
             Sign out
           </button>
-          <button type="button" onClick={onSave} disabled={state === "saving" || state === "loading"}>
-          <Check size={16} />
-          Save Profile
-          </button>
         </div>
-      </div>
+      ) : (
+        <form className="profile-section" key={section} onSubmit={(event) => {
+          event.preventDefault();
+          onSave(section);
+        }}>
+          {section === "profile" ? (
+            <>
+              <div className="profile-photo">
+                <div className="profile-avatar" aria-hidden="true">
+                  {avatarUrl ? <img src={avatarUrl} alt="" /> : <span>{initials}</span>}
+                </div>
+                <label className="avatar-upload-button" data-disabled={settingsBusy}>
+                  <Camera size={16} aria-hidden="true" />
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    disabled={settingsBusy}
+                    onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      event.target.value = "";
+                      if (file) onAvatarUpload(file);
+                    }}
+                  />
+                  {avatarState === "uploading" ? "Uploading photo..." : "Change photo"}
+                </label>
+              </div>
+              {avatarState === "error" ? <p className="profile-error" role="alert">{avatarError}</p> : null}
+              <fieldset className="profile-grid" disabled={settingsBusy}>
+                <label className="profile-field">
+                  <span>Username</span>
+                  <div className="profile-input">
+                    <AtSign size={16} />
+                    <input
+                      value={form.username}
+                      onChange={(event) => update("username", event.target.value)}
+                      placeholder="moonwatcher"
+                      autoComplete="username"
+                    />
+                  </div>
+                  <small>Use 3-24 letters, numbers, or underscores.</small>
+                </label>
+
+                <label className="profile-field">
+                  <span>Display name</span>
+                  <input
+                    value={form.display_name}
+                    onChange={(event) => update("display_name", event.target.value)}
+                    autoComplete="nickname"
+                    maxLength={60}
+                  />
+                </label>
+
+                <label className="profile-field full">
+                  <span>Bio</span>
+                  <textarea
+                    value={form.bio}
+                    onChange={(event) => update("bio", event.target.value)}
+                    maxLength={180}
+                  />
+                </label>
+
+                <label className="profile-field">
+                  <span>Instagram</span>
+                  <input
+                    value={form.instagram_handle}
+                    onChange={(event) => update("instagram_handle", event.target.value)}
+                    placeholder="@handle"
+                  />
+                </label>
+
+                <label className="profile-field">
+                  <span>TikTok</span>
+                  <input
+                    value={form.tiktok_handle}
+                    onChange={(event) => update("tiktok_handle", event.target.value)}
+                    placeholder="@handle"
+                  />
+                </label>
+
+                <label className="profile-field full">
+                  <span>Website</span>
+                  <div className="profile-input">
+                    <LinkIcon size={16} />
+                    <input value={form.website_url} onChange={(event) => update("website_url", event.target.value)} placeholder="https://..." />
+                  </div>
+                </label>
+              </fieldset>
+            </>
+          ) : (
+            <label className="profile-toggle">
+              <span>
+                <strong>Dream matching</strong>
+                <small id="dream-matching-description">Use eligible dreams to suggest connections with other dreamers.</small>
+              </span>
+              <input type="checkbox" aria-label="Dream matching" aria-describedby="dream-matching-description"
+                checked={form.matching_enabled} disabled={settingsBusy}
+                onChange={(event) => update("matching_enabled", event.target.checked)} />
+            </label>
+          )}
+          {error && (!saveSection || section === saveSection) ? <p className="profile-error" role="alert">{error}</p> : null}
+          <div className="profile-actions">
+            <small role="status">{status || (profile?.updated_at ? `Last saved ${editedDateTime(profile.updated_at, false)}` : "")}</small>
+            <button className="profile-save-button" type="submit" disabled={settingsBusy}>
+              <Check size={16} aria-hidden="true" />
+              {section === "profile" ? "Save profile" : "Save privacy"}
+            </button>
+          </div>
+        </form>
+      )}
     </motion.section>
   );
 }
@@ -3409,7 +3568,7 @@ function RangeInsightPanel({
           <h3>{rangeLabel(filter)} Reading</h3>
           <span>{entryCount} dream{entryCount === 1 ? "" : "s"} selected</span>
         </div>
-        <button type="button" onClick={onReflect} disabled={state === "reflecting"}>
+        <button type="button" onClick={onReflect} disabled={state === "reflecting" || entryCount === 0}>
           <Sparkles size={14} />
           <span>{state === "reflecting" ? "Reading" : "Read Range"}</span>
         </button>
@@ -3434,77 +3593,104 @@ function RangeInsightPanel({
             </div>
           ) : null}
         </>
-      ) : (
-        <p className="timeline-empty">Choose Daily, Weekly, or Monthly, then ask AI to read the selected dreams as one range.</p>
-      )}
+      ) : entryCount === 0 ? <p className="timeline-empty">No written entries in this range.</p> : null}
       {state === "error" ? <p className="image-error">{error}</p> : null}
     </section>
   );
 }
 
-type RangeAnalytics = {
-  label: string;
-  entries: number;
-  activeDays: number;
-  totalWords: number;
-  averageWords: number;
-  dreamSignalCount: number;
-  dreamSignalRate: number;
-  topThemes: string[];
-  topMood: string;
-  longestEntryDate: string;
-  longestEntryWords: number;
-};
+const analyticsDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const chartDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", weekday: "short" });
+const analyticsNumber = new Intl.NumberFormat();
+
+function formatAnalyticsDate(date: string, formatter = analyticsDate) {
+  return formatter.format(new Date(`${date}T12:00:00`));
+}
 
 function RangeAnalyticsPanel({ analytics }: { analytics: RangeAnalytics }) {
   const cards = [
-    { label: "Entries", value: analytics.entries.toString(), note: `${analytics.activeDays} active day${analytics.activeDays === 1 ? "" : "s"}` },
-    { label: "Words", value: analytics.totalWords.toString(), note: `${analytics.averageWords} avg per entry` },
-    { label: "Dream Signals", value: `${analytics.dreamSignalRate}%`, note: `${analytics.dreamSignalCount} entries with symbols` },
-    {
-      label: "Longest",
-      value: analytics.longestEntryWords ? analytics.longestEntryWords.toString() : "0",
-      note: analytics.longestEntryDate ? longDate(analytics.longestEntryDate) : "No written entries",
-    },
+    { label: "Entries", value: analytics.entries },
+    { label: "Writing days", value: analytics.activeDays },
+    { label: "Words", value: analytics.totalWords },
+    { label: "Words per entry", value: analytics.averageWords },
   ];
+  const { activity, topThemes, topMoods } = analytics;
+  const firstDay = activity[0].date;
+  const lastDay = activity[activity.length - 1].date;
+  const range = firstDay === lastDay ? formatAnalyticsDate(firstDay)
+    : `${formatAnalyticsDate(firstDay)} to ${formatAnalyticsDate(lastDay)}`;
+  const maxPerDay = Math.max(1, ...activity.map((day) => day.count));
 
   return (
-    <section className="command-panel" aria-label="Range analytics">
+    <section className="command-panel analytics-panel" aria-label="Range analytics">
       <div className="command-panel-head">
         <div>
-          <h3>{analytics.label} Analytics</h3>
-          <span>Selected range health</span>
+          <h3>Writing activity</h3>
+          <span>{range}</span>
         </div>
       </div>
-      <div className="analytics-grid">
-        {cards.map((card) => (
-          <article className="analytics-card" key={card.label}>
-            <span>{card.label}</span>
-            <strong>{card.value}</strong>
-            <small>{card.note}</small>
-          </article>
-        ))}
-      </div>
-      <div className="analytics-summary">
-        <strong>Pattern reading</strong>
-        <p>
-          {analytics.topThemes.length
-            ? `Top themes: ${analytics.topThemes.join(", ")}.`
-            : "No recurring themes have been saved for this range yet."}
-          {analytics.topMood ? ` Dominant mood: ${analytics.topMood}.` : ""}
-        </p>
-      </div>
+
+      {analytics.entries ? (
+        <>
+          <dl className="analytics-grid">
+            {cards.map(({ label, value }) => (
+              <div className="analytics-card" key={label}>
+                <dt>{label}</dt>
+                <dd>{analyticsNumber.format(value)}</dd>
+              </div>
+            ))}
+          </dl>
+          {activity.length > 1 ? (
+            <figure className="analytics-activity">
+              <figcaption>Entries by day</figcaption>
+              <ol className="analytics-bars" style={{ "--activity-columns": activity.length } as CSSProperties}>
+                {activity.map((day) => {
+                  const label = `${formatAnalyticsDate(day.date, chartDate)}: ${day.count} ${day.count === 1 ? "entry" : "entries"}`;
+                  return <li key={day.date} aria-label={label} title={label}>
+                    <span className={day.count ? "written" : ""} style={{ height: `${day.count / maxPerDay * 100}%` }} />
+                  </li>;
+                })}
+              </ol>
+              <div className="analytics-axis" aria-hidden="true">
+                <span>{formatAnalyticsDate(firstDay)}</span>
+                <span>{formatAnalyticsDate(lastDay)}</span>
+              </div>
+            </figure>
+          ) : null}
+
+          <div className="analytics-patterns">
+            <AnalyticsTags title="Top themes" items={topThemes} empty="No themes saved in this range." />
+            <AnalyticsTags title="Moods" items={topMoods} empty="No moods saved in this range." />
+          </div>
+        </>
+      ) : <p className="timeline-empty">No written entries in this range.</p>}
     </section>
   );
 }
 
-type EntryFilter = "daily" | "weekly" | "monthly";
+function AnalyticsTags({ title, items, empty }: { title: string; items: RangeAnalytics["topThemes"]; empty: string }) {
+  return (
+    <section className="analytics-tags">
+      <h4>{title}</h4>
+      {items.length ? (
+        <dl>
+          {items.map(({ label, count }) => (
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd>{count} {count === 1 ? "entry" : "entries"}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : <p>{empty}</p>}
+    </section>
+  );
+}
 
 function EntryFilterTabs({ value, onChange }: { value: EntryFilter; onChange: (value: EntryFilter) => void }) {
   return (
-    <div className="entry-filter" aria-label="Filter entries">
+    <div className="entry-filter" role="group" aria-label="Filter entries">
       {(["daily", "weekly", "monthly"] as EntryFilter[]).map((filter) => (
-        <button className={value === filter ? "active" : ""} key={filter} type="button" onClick={() => onChange(filter)}>
+        <button className={value === filter ? "active" : ""} key={filter} type="button" aria-pressed={value === filter} onClick={() => onChange(filter)}>
           {filter}
         </button>
       ))}
@@ -3512,17 +3698,6 @@ function EntryFilterTabs({ value, onChange }: { value: EntryFilter; onChange: (v
   );
 }
 
-function isEntryInFilter(entryDate: string, filter: EntryFilter) {
-  const date = new Date(`${entryDate}T12:00:00`);
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-
-  if (filter === "daily") return entryDate === isoToday(start);
-
-  if (filter === "weekly") start.setDate(start.getDate() - 6);
-  if (filter === "monthly") start.setDate(start.getDate() - 30);
-  return date >= start;
-}
 
 function buildStoredInsightCards(entry: JournalEntry): InsightCard[] {
   const cards: InsightCard[] = [];
@@ -3567,7 +3742,7 @@ function buildPeriodReflection(entries: JournalEntry[], period: "week" | "month"
   return `You wrote on ${daysText}. ${topThemes ? `Common themes: ${topThemes}. ` : ""}${topMood ? `Overall mood: ${topMood}.` : ""}`;
 }
 
-function buildRangeInsightPrompt(entries: JournalEntry[], filter: EntryFilter) {
+function buildRangeInsightPrompt(entries: RangeEntry[], filter: EntryFilter) {
   const written = entries
     .filter((item) => item.content.trim().length > 0)
     .sort((a, b) => a.entry_date.localeCompare(b.entry_date) || (a.entry_index || 0) - (b.entry_index || 0));
@@ -3596,30 +3771,6 @@ function buildRangeInsightPrompt(entries: JournalEntry[], filter: EntryFilter) {
   ].join("\n");
 }
 
-function buildRangeAnalytics(entries: JournalEntry[], filter: EntryFilter): RangeAnalytics {
-  const written = entries.filter((item) => item.content.trim().length > 0);
-  const wordsByEntry = written.map((item) => ({ entry: item, words: wordCount(item.content) }));
-  const totalWords = wordsByEntry.reduce((sum, item) => sum + item.words, 0);
-  const longest = wordsByEntry.reduce<(typeof wordsByEntry)[number] | null>((best, item) => (!best || item.words > best.words ? item : best), null);
-  const activeDays = new Set(written.map((item) => item.entry_date)).size;
-  const dreamSignalCount = written.filter((item) => countDreamSignals(item.content) > 0).length;
-  const topThemes = countTop(written.flatMap((item) => item.themes || [])).slice(0, 4);
-  const topMood = countTop(written.map((item) => item.mood).filter(Boolean) as string[])[0] || "";
-
-  return {
-    label: rangeLabel(filter),
-    entries: written.length,
-    activeDays,
-    totalWords,
-    averageWords: written.length ? Math.round(totalWords / written.length) : 0,
-    dreamSignalCount,
-    dreamSignalRate: written.length ? Math.round((dreamSignalCount / written.length) * 100) : 0,
-    topThemes,
-    topMood,
-    longestEntryDate: longest?.entry.entry_date || "",
-    longestEntryWords: longest?.words || 0,
-  };
-}
 
 function rangeLabel(filter: EntryFilter) {
   if (filter === "daily") return "Daily";
@@ -3631,11 +3782,6 @@ function wordCount(value: string) {
   return value.trim().split(/\s+/).filter(Boolean).length;
 }
 
-function countDreamSignals(value: string) {
-  const text = value.toLowerCase();
-  const dreamSignals = ["dream", "night", "sleep", "mirror", "water", "river", "train", "library", "door", "corridor", "floating", "memory"];
-  return dreamSignals.reduce((count, signal) => count + (text.includes(signal) ? 1 : 0), 0);
-}
 
 function countTop(values: string[]) {
   const counts = values.reduce<Record<string, number>>((acc, value) => {
@@ -3824,6 +3970,12 @@ function profileIssue(message: string) {
   return message || "Profile could not be saved.";
 }
 
+function profileErrorMessage(error: unknown, fallback = "Profile could not be saved.") {
+  return error && typeof error === "object" && "message" in error
+    ? asString(error.message) || fallback
+    : fallback;
+}
+
 function databaseIssue(message: string): AppIssue {
   const normalized = message.toLowerCase();
   if (normalized.includes("entry_index") || normalized.includes("schema cache")) {
@@ -3853,53 +4005,11 @@ function databaseIssue(message: string): AppIssue {
   };
 }
 
-function entryLabel(entry: JournalEntry, visibleEntries: JournalEntry[]) {
-  const editedAt = entry.updated_at || entry.created_at;
-  return editedDateTime(editedAt, hasMatchingEditMinute(entry, visibleEntries));
-}
-
 function entryTitle(entry: JournalEntry) {
   if (entry.summary) return entry.summary.split(/[.!?]/)[0].slice(0, 42) || "Dream note";
   const content = entry.content.trim();
   if (!content) return "Untitled dream";
   return content.split(/[.!?]/)[0].slice(0, 42) || "Dream note";
-}
-
-function entryMatchesQuery(entry: JournalEntry, needle: string, visibleEntries: JournalEntry[]) {
-  return entrySearchIndex(entry, visibleEntries).includes(needle);
-}
-
-function entrySearchIndex(entry: JournalEntry, visibleEntries: JournalEntry[]) {
-  const date = new Date(`${entry.entry_date}T00:00:00`);
-  const dateFormats = [
-    entry.entry_date,
-    longDate(entry.entry_date),
-    new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).format(date),
-    new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric", year: "numeric" }).format(date),
-    entryLabel(entry, visibleEntries),
-  ];
-
-  return [
-    entryTitle(entry),
-    entry.content,
-    entry.summary || "",
-    entry.mood || "",
-    ...(entry.themes || []),
-    ...dateFormats,
-  ]
-    .join(" ")
-    .toLowerCase();
-}
-
-function hasMatchingEditMinute(entry: JournalEntry, visibleEntries: JournalEntry[]) {
-  const editedAt = editMinuteKey(entry);
-  return visibleEntries.some((item) => item.id !== entry.id && editMinuteKey(item) === editedAt);
-}
-
-function editMinuteKey(entry: JournalEntry) {
-  const date = new Date(entry.updated_at || entry.created_at);
-  date.setSeconds(0, 0);
-  return date.getTime();
 }
 
 function editedDateTime(value: string, includeSeconds: boolean) {
@@ -3910,117 +4020,4 @@ function editedDateTime(value: string, includeSeconds: boolean) {
     minute: "2-digit",
     second: includeSeconds ? "2-digit" : undefined,
   }).format(new Date(value));
-}
-
-async function buildDiaryShareFile(entry: JournalEntry) {
-  const canvas = document.createElement("canvas");
-  canvas.width = 1200;
-  canvas.height = 1600;
-  const context = canvas.getContext("2d");
-  if (!context) throw new Error("Image export is unavailable in this browser.");
-
-  const background = context.createLinearGradient(0, 0, canvas.width, canvas.height);
-  background.addColorStop(0, "#f5ebd8");
-  background.addColorStop(0.55, "#efe1c7");
-  background.addColorStop(1, "#e7d5b5");
-  context.fillStyle = background;
-  context.fillRect(0, 0, canvas.width, canvas.height);
-
-  context.save();
-  context.globalAlpha = 0.08;
-  for (let index = 0; index < 18; index += 1) {
-    context.fillStyle = index % 2 === 0 ? "#7a5d36" : "#ffffff";
-    context.beginPath();
-    context.arc((index * 137) % canvas.width, (index * 91) % canvas.height, 220, 0, Math.PI * 2);
-    context.fill();
-  }
-  context.restore();
-
-  context.fillStyle = "rgba(108, 78, 41, 0.12)";
-  for (let y = 260; y < canvas.height - 120; y += 72) {
-    context.fillRect(132, y, canvas.width - 220, 2);
-  }
-
-  context.fillStyle = "rgba(135, 79, 63, 0.18)";
-  context.fillRect(170, 130, 3, canvas.height - 250);
-
-  context.fillStyle = "#6b5030";
-  context.font = "600 34px Georgia, serif";
-  context.fillText("MangDiary", 124, 108);
-
-  context.fillStyle = "#2f2418";
-  context.font = "700 58px Georgia, serif";
-  drawWrappedText(context, entryTitle(entry), 124, 186, 952, 68, 2);
-
-  context.fillStyle = "#6a5642";
-  context.font = "500 28px Inter, Arial, sans-serif";
-  context.fillText(longDate(entry.entry_date), 124, 286);
-
-  context.fillStyle = "#3a2c20";
-  context.font = "400 36px Georgia, serif";
-  drawWrappedText(context, entry.content.trim() || "This page was saved without text.", 124, 392, 930, 58, 17);
-
-  context.fillStyle = "#765f48";
-  context.font = "500 24px Inter, Arial, sans-serif";
-  const footer = entry.summary?.trim() || "Private page from the archive";
-  drawWrappedText(context, footer, 124, 1456, 930, 38, 2);
-
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((result) => {
-      if (result) resolve(result);
-      else reject(new Error("Diary image export failed."));
-    }, "image/png");
-  });
-
-  return new File([blob], `mangdiary-diary-${entry.entry_date}.png`, { type: "image/png" });
-}
-
-function drawWrappedText(
-  context: CanvasRenderingContext2D,
-  text: string,
-  x: number,
-  y: number,
-  maxWidth: number,
-  lineHeight: number,
-  maxLines: number,
-) {
-  const lines = wrapCanvasText(context, text.replace(/\s+/g, " ").trim(), maxWidth, maxLines);
-  lines.forEach((line, index) => {
-    context.fillText(line, x, y + index * lineHeight);
-  });
-}
-
-function wrapCanvasText(context: CanvasRenderingContext2D, text: string, maxWidth: number, maxLines: number) {
-  const words = text.split(" ").filter(Boolean);
-  if (!words.length) return [""];
-
-  const lines: string[] = [];
-  let current = "";
-
-  for (const word of words) {
-    const next = current ? `${current} ${word}` : word;
-    if (context.measureText(next).width <= maxWidth) {
-      current = next;
-      continue;
-    }
-
-    if (current) lines.push(current);
-    current = word;
-
-    if (lines.length === maxLines - 1) break;
-  }
-
-  if (lines.length < maxLines && current) {
-    lines.push(current);
-  }
-
-  if (lines.length === maxLines && words.join(" ") !== lines.join(" ")) {
-    let clipped = lines[maxLines - 1] || "";
-    while (clipped.length > 1 && context.measureText(`${clipped}...`).width > maxWidth) {
-      clipped = clipped.slice(0, -1);
-    }
-    lines[maxLines - 1] = `${clipped.trimEnd()}...`;
-  }
-
-  return lines.slice(0, maxLines);
 }

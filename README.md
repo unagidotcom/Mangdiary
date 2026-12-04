@@ -4,7 +4,7 @@ A mobile-first AI journal that opens directly to today's private entry.
 
 ## Setup
 
-1. Create a Supabase project and run `supabase/schema.sql`.
+1. Create a Supabase project and run `supabase/schema.sql`, then `supabase/circle-typing.sql`, `supabase/inbox-activity.sql`, and `supabase/circle-message-broadcast.sql`.
 2. Copy `.env.example` to `.env.local`.
 3. Fill `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and `GEMINI_API_KEY`.
 4. Run:
@@ -23,3 +23,5 @@ GEMINI_API_KEYS=first_key,second_key
 ```
 
 The single-key variable (`GEMINI_API_KEY`) still works and is tried before the list values.
+
+For an existing deployment, apply `supabase/circle-message-broadcast.sql` in the Supabase SQL Editor before deploying the chat update. It adds a private, receive-only Realtime topic for each circle. Broadcast carries only a message ID; the app still reads saved messages through the existing membership rules. Chat falls back to background polling until Broadcast connects.

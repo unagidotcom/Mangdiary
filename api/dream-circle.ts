@@ -164,21 +164,39 @@ async function sendCircleMessage(
   const { data: message, error: messageError } = await supabase
     .from("circle_messages")
     .insert({ circle_id: body.circleId, sender_id: userId, content })
-    .select("id")
-    .single<{ id: string }>();
+    .select("id, circle_id, sender_id, content, created_at")
+    .single();
   if (messageError) throw messageError;
 
+  try {
+    await notifyCircleMembers(supabase, circle, userId, senderMembership.alias ?? null, content);
+  } catch (error) {
+    // The message is already saved; a notification failure should not prompt a duplicate send.
+    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+    console.warn("Dream Circle inbox notification failed.", typeof code === "string" ? code : "");
+  }
+
+  return { messageId: message.id, message };
+}
+
+async function notifyCircleMembers(
+  supabase: ReturnType<typeof createClient<any>>,
+  circle: CircleRow,
+  userId: string,
+  alias: string | null,
+  content: string,
+) {
   const { data: profile } = await supabase
     .from("profiles")
     .select("username, display_name")
     .eq("id", userId)
     .maybeSingle<ProfileRow>();
-  const senderName = senderMembership.alias || profile?.display_name || profile?.username || "A dreamer";
+  const senderName = alias || profile?.display_name || profile?.username || "A dreamer";
 
   const { data: recipients, error: recipientsError } = await supabase
     .from("circle_members")
     .select("user_id")
-    .eq("circle_id", body.circleId)
+    .eq("circle_id", circle.id)
     .neq("user_id", userId)
     .is("left_at", null)
     .returns<CircleMemberRow[]>();
@@ -197,8 +215,6 @@ async function sendCircleMessage(
     const { error: notificationError } = await supabase.from("notifications").insert(notificationRows);
     if (notificationError) throw notificationError;
   }
-
-  return { messageId: message.id };
 }
 
 function readBearerToken(value: string | undefined) {
